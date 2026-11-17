@@ -2,18 +2,43 @@
 
 Callers retain authority/parent/disk bindings and supply their bound-file and
 require callbacks. Each validation checks current bindings and comparisons;
-unchanged subprocess facts may be reused within one bounded read scope.
-Writers retain fresh replay through the existing no_status_reuse boundary.
+unchanged subprocess facts may be reused within one bounded read or serialized
+delivery operation. Authority and all binding comparisons remain fresh.
 """
 from __future__ import annotations
 
 import json
+import contextlib
+import contextvars
 import os
 import re
 import shutil
 from pathlib import Path
 
 from lib.shot_contract import file_sha256
+
+
+_DELIVERY_MEDIA_FACTS = contextvars.ContextVar('delivery_media_facts', default=None)
+
+
+@contextlib.contextmanager
+def _delivery_media_facts():
+    """Reuse only media subprocess facts during one serialized delivery call.
+
+    This does not enable status/authority reuse beneath a writer. A later call,
+    another thread/task, or changed physical/recipe/tool inputs recomputes.
+    """
+    from lib.production_autonomy import _reuse_owner
+    owner = _reuse_owner()
+    current = _DELIVERY_MEDIA_FACTS.get()
+    if current is not None and current['owner'] == owner:
+        yield
+        return
+    token = _DELIVERY_MEDIA_FACTS.set({'owner': owner, 'entries': {}})
+    try:
+        yield
+    finally:
+        _DELIVERY_MEDIA_FACTS.reset(token)
 
 
 
@@ -34,14 +59,18 @@ def _status_media_fact(kind, arguments, files, compute):
     """Bounded reuse of subprocess-produced facts, never a validation verdict.
 
     Record/recipe/receipt comparisons and bound/require callbacks still execute
-    freshly in their callers. Every read-scope hit rechecks physical inputs,
-    implementation and resolved tools; writers/locks always recompute.
+    freshly in their callers. Every hit rechecks physical inputs, implementation
+    and resolved tools. Only serialized delivery opts into factual writer reuse.
     """
     import subprocess
-    from lib.production_autonomy import _active_reuse, status_reused
+    from lib.production_autonomy import _active_reuse, _reuse_owner, _reuse_value, _REUSE_PLATFORM
+    memo = _active_reuse()
+    delivery = _DELIVERY_MEDIA_FACTS.get()
+    if delivery is not None and delivery['owner'] == _reuse_owner() and _REUSE_PLATFORM:
+        memo = delivery['entries']
     # A root-less relative binding may be resolved by the caller's bound helper
     # somewhere other than CWD. Without the actual absolute source, stay fresh.
-    if _active_reuse() is None or any(not Path(path).is_absolute() for path in files):
+    if memo is None or any(not Path(path).is_absolute() for path in files):
         return compute()
     from lib.production_execution import _digest
     from tools.video import video_trimmer
@@ -63,7 +92,7 @@ def _status_media_fact(kind, arguments, files, compute):
                      video_trimmer.RETIME_SPEED_RANGE, environment]
     key = ('local_media_fact', kind, _digest([arguments, configuration]), programs,
            tuple(id(helper) for helper in helpers))
-    return status_reused(key, dependencies, compute)
+    return _reuse_value(memo, key, dependencies, compute)
 
 
 def _probe_json(arguments, files, context):

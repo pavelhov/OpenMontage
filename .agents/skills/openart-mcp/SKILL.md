@@ -15,6 +15,14 @@ Direct video references and references used only to compose a starting image
 are different inputs; keep those roles in the existing package. These instructions
 do not change the selected transport, authority or once-only factory contract.
 
+For prop exchanges and physical payoffs, apply the linked visual-development
+method: one staged ownership transfer at a time with other props still, concise
+current owner/color/material, and imminent contact → consequence in its own
+payoff shot. Remove competing handling instead of appending preservation walls;
+put reaction/victory/dialogue adjacent. Coverage follows the story within current
+caps and exact native roles, not a fixed four-image/four-group recipe. Internal
+cuts in prompt text do not create an unsupported native multi-clip control.
+
 ## Choose and prepare a route
 
 1. Refresh stale discovery and account observations through the signed-in connector, not HTTP or local credentials. Call `mcp__codex_apps__openart_openart_model_list({})`, call `mcp__codex_apps__openart_openart_model_form_get({model, mode})` for each listed video model/mode, and call `mcp__codex_apps__openart_openart_account_get({})`. Preserve each exact `structuredContent` result and its tool name, arguments, and observation time.

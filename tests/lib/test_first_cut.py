@@ -21,6 +21,7 @@ from tools.base_tool import ToolResult
 from tools.video.video_compose import VideoCompose
 
 REAL_RUN = subprocess.run  # captured before the offline fixture patches the module
+REAL_WHICH = shutil.which
 
 needs_ff = pytest.mark.skipif(not (shutil.which('ffmpeg') and shutil.which('ffprobe')),
                               reason='ffmpeg/ffprobe unavailable')
@@ -93,6 +94,113 @@ def test_parallel_standalone_delivery_reuses_one_retained_operation(p, monkeypat
     assert results[0]['first_cut'] == results[1]['first_cut']
     assert results[0]['operation_id'] == results[1]['operation_id']
     assert len(calls) == len(draft._cut_records(p.root)) == 1
+
+
+def test_reselect_matching_export_copies_bytes_into_new_current_cut(p, monkeypatch):
+    p.generate('entry')
+    original_rows = draft.first_cut_candidates(p.root)
+    monkeypatch.setattr(subprocess, 'run', REAL_RUN)
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
+    source = lavfi(p.root / 'assets/video/reuse-source.mp4', 'red', 440)
+    original_rows[0].update(output={'path': str(source.relative_to(p.root)), 'sha256': file_sha256(source)},
+                            duration_seconds=1.0)
+    current = copy.deepcopy(original_rows)
+    calls = []
+    original_compose = VideoCompose._compose
+
+    def compose(self, inputs):
+        calls.append(inputs)
+        return original_compose(self, inputs)
+
+    monkeypatch.setattr(VideoCompose, '_compose', compose)
+    monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: copy.deepcopy(current))
+    first = draft.deliver_standalone(p.root)
+    record_path = p.root / first['first_cut']['path']
+    frozen_record = record_path.read_bytes()
+    alternate = lavfi(p.root / 'assets/video/alternate.mp4', 'blue', 660)
+    current[0]['output'] = {'path': str(alternate.relative_to(p.root)), 'sha256': file_sha256(alternate)}
+    second = draft.deliver_standalone(p.root, reuse_matching_export=True)
+    assert len(calls) == 2 and first['export'] != second['export']
+    current[:] = copy.deepcopy(original_rows)
+    third = draft.deliver_standalone(p.root, reuse_matching_export=True)
+    assert len(calls) == 2  # B → C → B needs no second B encode.
+    assert third['export']['sha256'] == first['export']['sha256']
+    assert third['export']['path'] != first['export']['path']
+    assert third['currency'] == {'status': 'current', 'reasons': []}
+    assert draft.latest_first_cut(p.root)['sequence'] == 3
+    assert record_path.read_bytes() == frozen_record
+    assert draft.deliver_standalone(p.root, reuse_matching_export=True)['first_cut'] == third['first_cut']
+    assert len(calls) == 2
+    def changed_compose(self, inputs):
+        calls.append(inputs)
+        return original_compose(self, {**inputs, 'crf': 28})
+    monkeypatch.setattr(VideoCompose, '_compose', changed_compose)
+    changed = draft.deliver_standalone(p.root, reuse_matching_export=True)
+    assert len(calls) == 3 and changed['export'] != third['export']
+    # Current source hashing remains mandatory even after a matching old export.
+    (p.root / original_rows[0]['output']['path']).write_bytes(b'SYNTHETIC changed source')
+    with pytest.raises(ValueError, match='candidate bytes changed'):
+        draft.deliver_standalone(p.root, reuse_matching_export=True)
+
+
+def test_matching_export_never_reuses_changed_export_or_current_provenance(p, monkeypatch):
+    p.generate('entry')
+    calls = []
+
+    def compose(inputs):
+        calls.append(inputs)
+        Path(inputs['output_path']).write_bytes(b'SYNTHETIC render ' + str(len(calls)).encode())
+        return ToolResult(success=True)
+
+    first = draft.deliver_standalone(p.root, compose=compose)
+    (p.root / first['export']['path']).write_bytes(b'SYNTHETIC tampered export')
+    second = draft.deliver_standalone(p.root, compose=compose, reuse_matching_export=True)
+    assert len(calls) == 2 and second['export']['sha256'] != first['export']['sha256']
+    def revoked(*args, **kwargs):
+        raise ValueError('SYNTHETIC current authority changed')
+    monkeypatch.setattr(draft, '_candidate_provenance', revoked)
+    third = draft.deliver_standalone(p.root, compose=compose, reuse_matching_export=True)
+    assert third['export'] is None and third['missing']
+    assert len(calls) == 2
+
+
+def test_matching_export_declines_same_name_changed_profile_and_injected_composer(p, monkeypatch):
+    from dataclasses import replace
+    from lib import media_profiles
+    p.generate('entry')
+    candidates = draft.first_cut_candidates(p.root)
+    monkeypatch.setattr(subprocess, 'run', REAL_RUN)
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
+    source = lavfi(p.root / 'assets/video/profile-source.mp4', 'red', 440)
+    candidates[0].update(output={'path': str(source.relative_to(p.root)), 'sha256': file_sha256(source)},
+                         duration_seconds=1.0)
+    monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: copy.deepcopy(candidates))
+    calls, original = [], VideoCompose._compose
+    def observed(self, inputs):
+        calls.append(inputs)
+        return original(self, inputs)
+    monkeypatch.setattr(VideoCompose, '_compose', observed)
+    first = draft.deliver_standalone(p.root, export_profile='tiktok_720p')
+    assert first['export'] is not None
+    profile = media_profiles.get_profile('tiktok_720p')
+    monkeypatch.setitem(media_profiles.ALL_PROFILES, profile.name, replace(profile, crf=profile.crf + 1))
+    second = draft.deliver_standalone(p.root, export_profile='tiktok_720p', reuse_matching_export=True)
+    assert second['export'] is not None and len(calls) == 2
+    injected = []
+    def compose(inputs):
+        injected.append(inputs)
+        return VideoCompose().execute(inputs)
+    third = draft.deliver_standalone(p.root, export_profile='tiktok_720p',
+                                     reuse_matching_export=True, compose=compose)
+    assert third['export'] is not None and len(injected) == 1 and len(calls) == 3
+    cards = [{'before_shot_id': 'entry', 'text': 'SYNTHETIC title', 'duration_seconds': 0.2}]
+    with_card = draft.deliver_standalone(p.root, export_profile='tiktok_720p', title_cards=cards)
+    assert with_card['export'] is not None
+    draft.deliver_standalone(p.root, export_profile='tiktok_720p', title_cards=[], reuse_matching_export=True)
+    before = len(calls)
+    reselected = draft.deliver_standalone(p.root, export_profile='tiktok_720p',
+                                         title_cards=cards, reuse_matching_export=True)
+    assert reselected['export'] is not None and len(calls) == before + 1
 
 
 def test_failed_predicate_candidate_is_disclosed_never_strict(p):

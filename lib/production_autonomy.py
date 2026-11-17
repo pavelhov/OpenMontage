@@ -1696,7 +1696,11 @@ def status_reused(key, bases, compute):
     ``bases`` keeps the identical stamp. Outside a scope, under
     :func:`no_status_reuse`, on another thread/task or an unsupported platform or
     filesystem this always recomputes. Exceptions are never retained."""
-    memo = _active_reuse()
+    return _reuse_value(_active_reuse(), key, bases, compute)
+
+
+def _reuse_value(memo, key, bases, compute):
+    """Stamped factual-value memo; caller owns its bounded context and scope."""
     if memo is None:
         return compute()
     bases = tuple(str(Path(b).expanduser().resolve()) for b in bases)

@@ -210,11 +210,10 @@ image authority, depicting the same individual. Keep each scene's prop inventory
 and ownership explicit and local. Inherit only named attributes from earlier
 images; do not copy a global prop list or the old location's palette into a new
 setting. Each image prompt and its `preserve` clauses describe only the current
-state: what exists, its count, who holds it and any important absences. Put later
-forms, ownership changes and completed results only in the action/shot where they
-occur. A setting or scale reference must explicitly exclude prior props no longer
-present; name empty hands when earlier ownership has ended. Do not carry a global
-sequence of prop forms into every board or invariant. Use an isolated prop
+state: concise count/owner and distinctive color/material, with only important
+absences. Put changes only in their action. Exclude a stale reference prop when
+needed, rather than copying the past/future inventory or long preserve walls.
+Remove nonessential competing props/handling before adding constraints. Use an isolated prop
 reference when a persistent design or its construction needs one, rather than
 relying on a colour description, while retaining the common clean cast
 anchors for appearance. Do not daisy-chain changing appearances or override that
@@ -300,6 +299,14 @@ followed by visible release/separation and rest. For a flexible prop contacting 
 face, a short clear path and brief contact may preserve the joke without demanding
 wrapping or face-conforming deformation. These are staging options, not prop or
 genre bans. Keep dependent movements few and contacts reachable.
+For an important ownership change, stage the hand already near the correct
+object, then show transfer and readable new ownership as the dominant action;
+keep other props still and cut between distinct exchanges. Stage an essential
+payoff close to contact and request contact → consequence alone. Put approach
+errands, other grabs, dialogue and victorious eating in adjacent coverage.
+Choose short shots for those causal boundaries within retained caps and native
+roles, not a fixed image/group count. Simplify overload without erasing kinetic
+comedy or changing the cast's construction; no allowance or gate is added.
 For a short single-event test, simplify the mechanism while preserving its
 observable consequence or consequential response. A natural expression or return
 action can carry that meaning; inferred intention alone cannot replace it.

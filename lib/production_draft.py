@@ -53,7 +53,8 @@ def _delivery_serialized(function):
 
     @functools.wraps(function)
     def wrapper(project_dir, *args, **kwargs):
-        with delivery_lock(project_dir):
+        from lib.production_trim_validation import _delivery_media_facts
+        with delivery_lock(project_dir), _delivery_media_facts():
             return function(project_dir, *args, **kwargs)
     return wrapper
 
@@ -235,6 +236,12 @@ _SAFE_ID = r'[A-Za-z0-9][A-Za-z0-9_-]*'
 
 def _probe(path):
     """Current-byte technical evidence for a playable media file."""
+    from lib.production_trim_validation import _status_media_fact
+    return _status_media_fact('draft_probe', [str(path), id(_probe_fresh)], [path],
+                              lambda: _probe_fresh(path))
+
+
+def _probe_fresh(path):
     process = subprocess.run(
         ['ffprobe', '-v', 'error', '-show_entries',
          'format=duration:stream=codec_type,codec_name,width,height', '-of', 'json', str(path)],
@@ -853,10 +860,45 @@ def _find_intent(root, operation_id):
     return found
 
 
+def _render_binding(profile, compose):
+    """Exact current registered renderer inputs; unknown/custom renderers decline reuse."""
+    if compose is not None:
+        return None
+    import hashlib
+    import marshal
+    import shutil
+    from dataclasses import asdict
+    from lib import media_profiles, production_execution as execution
+    from tools.video import video_compose
+    program = shutil.which('ffmpeg')
+    if program is None:
+        return None
+    try:
+        methods = {}
+        for name in dir(video_compose.VideoCompose):
+            method = getattr(video_compose.VideoCompose, name)
+            code = getattr(method, '__code__', None)
+            if code is not None:
+                methods[name] = hashlib.sha256(marshal.dumps(code)).hexdigest()
+        return execution._digest({
+            'profile': asdict(profile) if profile is not None else None,
+            'implementation': {str(path): file_sha256(path) for path in
+                (Path(__file__), Path(video_compose.__file__), Path(media_profiles.__file__), Path(program))},
+            'methods': methods,
+            'helpers': {name: hashlib.sha256(marshal.dumps(helper.__code__)).hexdigest()
+                        for name, helper in (('probe', _probe), ('probe_fresh', _probe_fresh),
+                                             ('title_card', _render_title_card), ('run', subprocess.run))},
+            'environment': {name: os.environ.get(name) for name in
+                ('PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH')},
+        })
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+
+
 @_write
 @_delivery_serialized
 def compose_first_cut(project_dir, *, compose=None, export_profile=None, operation_id=None,
-                      title_cards=None, source_clips=None):
+                      title_cards=None, source_clips=None, reuse_matching_export=False):
     """Render a versioned preview from current candidates and record it immutably.
 
     ``export_profile`` (explicit media profile name) is validated before any
@@ -868,6 +910,10 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     the original beside its replacement; probe uncertainty preserves it for retry.
     Changed clip/profile bindings reject the stale intent.
 
+    ``reuse_matching_export`` may copy an intact, technically rechecked earlier
+    export with these exact current clip/profile/card bindings into a new cut.
+    Current provenance and findings are still resolved; old records stay frozen.
+
     ``title_cards`` inserts short silent edit-only cards before named shots
     (None keeps the latest cut's cards, [] removes them). ``source_clips``
     registers exact external completion clips for shots this project cannot
@@ -878,6 +924,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     from lib.media_profiles import get_profile
     root = Path(project_dir).resolve()
     profile = get_profile(export_profile) if export_profile is not None else None
+    if type(reuse_matching_export) is not bool:
+        raise ValueError('reuse_matching_export must be boolean')
     if operation_id is not None and (not isinstance(operation_id, str) or not operation_id.strip()):
         raise ValueError('compose operation_id must be a nonempty string')
     marker = execution._read(root / 'project.json')
@@ -893,6 +941,27 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         raise ValueError('title card must precede a shot placed in this cut')
     bindings = _compose_bindings(root, clips, export_profile, cards) if operation_id is not None else None
     bindings_sha256 = execution._digest(bindings) if operation_id is not None else None
+    render_binding = _render_binding(profile, compose)
+    reusable = None
+    # Title-card pixels depend on implicit font configuration, which is not a
+    # retained render input. Keep their existing normal rendering path.
+    if reuse_matching_export and render_binding is not None and not cards:
+        current_contract = contract_digest(contract)
+        for old_path, old in sorted(_cut_records(root), key=lambda item: item[1]['sequence'], reverse=True):
+            if (file_sha256(old_path) == old_path.stem
+                    and old.get('project_id') == marker['project_id']
+                    and old.get('story_revision') == marker['story_revision']
+                    and old.get('contract_sha256') == current_contract
+                    and old.get('export_profile') == export_profile
+                    and old.get('audio') == 'native_source'
+                    and old.get('render_binding_sha256') == render_binding
+                    and old.get('export') and old.get('status') in {'complete', 'partial'}
+                    and _export_intact(root, old) and _title_cards_intact(root, old)
+                    and _clip_media_bindings(old['clips'], placed=True)
+                    == _clip_media_bindings(clips, title_cards=old.get('title_cards', []))
+                    and [{key: card[key] for key in _TITLE_CARD_KEYS} for card in old.get('title_cards', [])] == cards):
+                reusable = old
+                break
     recorded = set()
     latest_sequence = max([record['sequence'] for _, record in _cut_records(root)], default=0)
     if operation_id is not None:
@@ -908,6 +977,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
                 raise ValueError('compose operation was recorded with different clips, profile or audio')
             recorded.add(record['sequence'])
             if (record['sequence'] == latest_sequence and record['status'] != 'render_failed'
+                    and (not reuse_matching_export or (render_binding is not None
+                         and record.get('render_binding_sha256') == render_binding))
                     and _export_intact(root, record)
                     and _title_cards_intact(root, record)
                     and _clip_media_bindings(record['clips'], placed=True)
@@ -917,7 +988,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     if intent is not None:
         if {key: intent.get(key) for key in bindings} != bindings:
             raise ValueError('compose intent bindings differ from current clips, profile or audio')
-        if intent['sequence'] in recorded:
+        if (intent['sequence'] in recorded or (reuse_matching_export
+                and intent.get('render_binding_sha256') != render_binding)):
             intent = None
     if intent is not None:
         sequence, directory = intent['sequence'], intent_path.parent
@@ -959,6 +1031,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     if operation_id is not None and intent is None:
         intent = {'version': '1.0', 'kind': 'first_cut_compose_intent', 'operation_id': operation_id,
                   'sequence': sequence, 'output': _rel(root, output), **bindings}
+        if render_binding is not None:
+            intent['render_binding_sha256'] = render_binding
         temporary = directory / (_INTENT + '.tmp')
         temporary.write_text(json.dumps(intent, indent=2))
         temporary.replace(directory / _INTENT)
@@ -967,7 +1041,19 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
                    'cut_sequence': sequence, 'output_path': _rel(root, output)}
     if placed:
         resumed = None
-        if operation_id is not None and output.is_file():
+        if reusable is not None and not output.exists():
+            import shutil
+            source = root / reusable['export']['path']
+            temporary = output.with_suffix('.reuse.tmp')
+            shutil.copyfile(source, temporary)
+            if file_sha256(temporary) != reusable['export']['sha256']:
+                raise ValueError('matching export changed while copying; original preserved')
+            temporary.replace(output)
+            emit_event(root, {'event': 'first-cut-export-reused', **observation,
+                              'source_export': reusable['export']})
+        if (operation_id is not None or reusable is not None) and output.is_file():
+            if reusable is None and intent is not None and intent.get('render_binding_sha256') != render_binding:
+                render_binding = None  # A legacy resume cannot attest today's renderer.
             technical, problem = _verify_render(output, profile, cursor, segment_count)
             if problem is None:
                 resumed = technical
@@ -1039,6 +1125,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         record['title_cards'] = placed_cards
     if export_profile is not None:
         record['export_profile'] = export_profile
+    if render_binding is not None:
+        record['render_binding_sha256'] = render_binding
     if operation_id is not None:
         record['operation_id'] = operation_id
         record['compose_bindings_sha256'] = bindings_sha256
@@ -1057,7 +1145,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
 @_write
 @_delivery_serialized
 def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, compose=None,
-                       title_cards=None, source_clips=None):
+                       title_cards=None, source_clips=None, reuse_matching_export=False):
     """Engine-only saved draft cut from current candidates; no Studio, Drive or account.
 
     Idempotent per ``operation_id`` (default derives from current clip and
@@ -1075,7 +1163,8 @@ def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, c
         clips = [row for row in first_cut_candidates(root) if row['status'] == 'candidate']
         operation_id = 'deliver-' + execution._digest(_compose_bindings(root, clips, export_profile, cards))[:24]
     cut = compose_first_cut(root, compose=compose, title_cards=cards,
-                            export_profile=export_profile, operation_id=operation_id)
+                            export_profile=export_profile, operation_id=operation_id,
+                            reuse_matching_export=reuse_matching_export)
     binding = {'path': _rel(root, cut['path']), 'sha256': cut['sha256']}
     status = first_cut_media_status(root, binding)
     return {'status': 'cut_saved', **first_cut_outcome(root, binding), 'currency': status,

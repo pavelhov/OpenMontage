@@ -212,17 +212,46 @@ def test_registered_retime_replay_reused_only_in_one_read_scope_and_not_writers(
     assert len(replays()) == 4  # A later public read gets a fresh proof.
 
 
+def test_serialized_delivery_reuses_retime_facts_but_not_validation_verdicts(registered_retime, monkeypatch):
+    from lib import production_autonomy as autonomy, production_draft as draft
+    from tests.lib.test_trimmed_derivative import check
+    value, record, _, _ = registered_retime
+    run, calls, verdicts = subprocess.run, [], []
+    def observed(argv, **kwargs):
+        calls.append(list(argv))
+        return run(argv, **kwargs)
+    monkeypatch.setattr(subprocess, 'run', observed)
+
+    @draft._write
+    @draft._delivery_serialized
+    def delivery(root):
+        for _ in range(4):
+            autonomy.status_reused(('SYNTHETIC eligibility',), [root], lambda: verdicts.append(1))
+            check(value, record)
+    delivery(value.root)
+    assert len(verdicts) == 4
+    assert len([argv for argv in calls if '-filter_complex' in argv]) == 1
+    assert len([argv for argv in calls if '-show_frames' in argv]) == 1
+    delivery(value.root)  # A separate request must recompute all facts.
+    assert len(verdicts) == 8
+    assert len([argv for argv in calls if '-filter_complex' in argv]) == 2
+
+
+@pytest.mark.parametrize('reuse_scope', ['status', 'delivery'])
 @pytest.mark.parametrize('target', ['parent_output', 'output', 'preserved_output', 'recipe',
     'execution_receipt', 'outgoing_frame', 'outgoing_receipt', 'approval', 'parent_request'])
-def test_registered_retime_same_read_changed_input_never_reuses_a_pass(registered_retime, target):
+def test_registered_retime_same_read_changed_input_never_reuses_a_pass(registered_retime, target, reuse_scope):
     import os
+    import contextlib
     from lib import production_autonomy as autonomy
+    from lib.production_trim_validation import _delivery_media_facts
     from tests.lib.test_trimmed_derivative import check
     value, record, _, _ = registered_retime
     if target == 'approval': path = Path(record['approval']['evidence']['path'])
     elif target == 'parent_request': path = value.root / 'production_attempts' / record['parent_attempt_id'] / 'request.json'
     else: path = Path(record[target]['path'])
-    with autonomy.status_reuse():
+    scope = autonomy.status_reuse if reuse_scope == 'status' else _delivery_media_facts
+    with (autonomy.no_status_reuse() if reuse_scope == 'delivery' else contextlib.nullcontext()), scope():
         check(value, record)
         stamp = path.stat()
         data = path.read_bytes()
@@ -234,9 +263,11 @@ def test_registered_retime_same_read_changed_input_never_reuses_a_pass(registere
         with pytest.raises(ValueError): check(value, record)
 
 
-def test_registered_retime_changed_inline_recipe_or_receipt_cannot_reuse_facts(registered_retime):
+@pytest.mark.parametrize('reuse_scope', ['status', 'delivery'])
+def test_registered_retime_changed_inline_recipe_or_receipt_cannot_reuse_facts(registered_retime, reuse_scope):
+    import contextlib
     from lib import production_autonomy as autonomy
-    from lib.production_trim_validation import _validate_retimed_cut
+    from lib.production_trim_validation import _validate_retimed_cut, _delivery_media_facts
     value, record, _, _ = registered_retime
     recipe = json.loads(Path(record['recipe']['path']).read_text())
     receipt = json.loads(Path(record['execution_receipt']['path']).read_text())
@@ -244,7 +275,8 @@ def test_registered_retime_changed_inline_recipe_or_receipt_cannot_reuse_facts(r
         path = Path(item['path'])
         require(file_sha256(path) == item['sha256'], label + ' changed')
         return path
-    with autonomy.status_reuse():
+    scope = autonomy.status_reuse if reuse_scope == 'status' else _delivery_media_facts
+    with (autonomy.no_status_reuse() if reuse_scope == 'delivery' else contextlib.nullcontext()), scope():
         _validate_retimed_cut(record, recipe, receipt, bound, require, _aac_sha256, value.root)
         def changed_bound(*args): raise ValueError('SYNTHETIC current bound check')
         with pytest.raises(ValueError, match='current bound check'):

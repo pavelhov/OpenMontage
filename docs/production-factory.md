@@ -467,6 +467,19 @@ action; an illustration of an intended endpoint is not an outgoing video frame.
 The existing producer dispatches eligible independent originals while others
 render and after an unrelated original fails. Do not infer dependencies merely
 from chronological story order or rewrite frozen historical requests.
+Load the task's selected current owners/brief once and reuse that context;
+reopen changed relevant inputs or missing facts rather than all legacy stages.
+Dispatch ready independent shots through the normal returned actions. Between
+preparation actions, at a safe boundary after image import/review and with no
+unused generation handoff held, inspect at most one older original with
+`resume_original_attempt(root, attempt_id, request_sha256=exact_digest)`. An exact
+retained nonterminal original may expose a bound poll `action`; not every
+inspection returns one. Invoke that actual host poll once, retain its full result
+and complete it through the account client's `complete_action` (with
+`defer_finalization=True` on the identity client for intermediate saves), then
+obey the fresh normal returned action, including any original download/collect.
+Never side-poll while holding an unused once-only generation envelope. This adds
+no poll loop, controller, timer, selector-priority change or new attempt/scope.
 
 `resume_original_attempt` also collects an exact Grok CLI native download transport
 failure when the retained failed update binds one original `vidgen.x.ai` video URL
@@ -539,6 +552,27 @@ cut's actual duration and disclose its findings. `strict_selected` stays false
 for unknown/failed observations; certification remains separate. Repeating the
 same selection/cut is idempotent. Generic manifest selection gates remain strict.
 This adds no generation attempt, repair authority or review gate.
+
+When the account brief requires comparison exports, bind and check each actual
+variant's current bytes, intervals/rates and disclosures. Reuse only unchanged
+applicable source facts; changed selections/bytes/inputs require the affected
+checks. Save all variants and the chosen primary before one shared account
+archive/report/backup closeout. Where the account client supports deferring that
+closeout, use its documented option; do not infer such a flag on engine APIs.
+Per-variant export/copy/provenance work remains required. This guidance promises
+no measured runtime improvement or waiver of original/input validation.
+The engine's optional `reuse_matching_export=True` on `compose_first_cut` or
+`deliver_standalone` reuses intact prior encoded bytes only for card-free cuts
+from the registered composer, with matching retained `render_binding_sha256`
+proof of resolved profile values, composer/helper implementation, resolved FFmpeg
+path/bytes and environment. The same project, story/contract, native audio and
+current clip bytes/timings must also match. Legacy cuts without that proof,
+custom composers and title-card cuts use the ordinary render path; old records
+are not rewritten to enable reuse.
+It still validates current authority, provenance, findings and technical facts,
+checks the copied SHA and appends a new current cut record; it does not rewrite
+the earlier version. The default is false; no eligible exact match uses the
+ordinary render path. This engine option is distinct from account deferred closeout.
 
 Ready independent originals can dispatch concurrently. Before final assembly,
 collect each exact CLI original: a qualified nonterminal stream returns bounded

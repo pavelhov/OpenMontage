@@ -214,6 +214,13 @@ through the same normal path.
 Use descriptive comparison copies in the registered delivery folder so a later
 delivery cannot overwrite them. This adds no generation run, policy, approval
 stage or alternate renderer; the identity brief owns which exports are required.
+Each variant keeps current exact-byte bindings and checks specific to its changed
+intervals, rates, audio mapping and selection. Reuse unchanged applicable source
+facts rather than repeating their whole analysis, without applying an old verdict
+to changed media. After all variants and the chosen primary are saved, complete
+the account's shared still archive, final episode report and backup once; a client
+with a documented deferred-closeout option may use it for intermediate saves.
+That account option is not a new `record_derived_edit` or engine-delivery flag.
 
 ## Audio and cut boundaries
 
@@ -250,12 +257,16 @@ completion or dialogue completeness.
 
 ## Verification cost and limits
 
-Every canonical-cut validation, including disk-loaded selection, replays the
-exact local cut and outgoing sampling and compares current bytes. An agent can
-write a self-consistent on-disk record directly, so registration history alone
-cannot prove derivation. Re-encoded cuts incur another encode per validation;
-copy cuts incur a local remux. Final-PTS probing also decodes the selected video.
-This narrow workflow has no persistent proof cache or signing system.
+Canonical-cut validation, including disk-loaded selection, checks current bytes
+and bindings; registration history alone cannot prove derivation. Local cut and
+outgoing-sampling replay normally re-encode or remux, and final-PTS probing
+decodes the selected video. Within a bounded current read/serialized delivery,
+an unchanged factual subprocess result may be reused only while physical inputs,
+recipes, receipts, helpers, resolved tools and environment still match. Changes
+invalidate the affected facts. Eligibility, authority and current selection
+checks are never cached; registration/outside that scope uses fresh validation.
+There is no persistent proof cache or signing system, and no measured live-speed
+improvement is claimed by this reuse.
 
 Exact-byte replay uses the installed FFmpeg environment and may fail closed
 after an encoder/environment change. A historical tool adapter version remains

@@ -33,6 +33,10 @@ Do not optimize only for information density.
 ### 2. Protect Strong Moments
 
 If a look, line, or gesture is doing the work, let it live. Do not over-cover it with extra inserts.
+Keep each important ownership transfer readable through its completed new owner,
+and preserve the physical payoff's contact → consequence before cutting to the
+reaction or victory. Editing cannot imply a missing transfer or contact happened;
+disclose absent footage rather than hiding it under a line, bite or cutaway.
 Keep 1x when it serves the moment. Treat 1.25x and 1.5x as candidates judged from
 actual motion and delivery, with pitch-preserving audio and complete words.
 Do not invent heard words or speech-boundary timestamps. Retain uncertain speech
@@ -42,7 +46,10 @@ authorized cuts and retimes, then inspect the resulting sequence before handoff.
 
 ### 3. Use Sound To Push The Edit
 
-Ambience, impacts, dropouts, and music changes should help create momentum between scenes.
+Use impacts, dropouts and only the ambience/music the current brief permits to
+shape momentum. For a no-BGM native-dialogue/SFX brief, retain the named physical
+sounds and otherwise silence through words, pauses and transitions; add no
+musical bed or sting. This changes no audio-review or generation authority.
 
 ### 4. Use Metadata For Timing Logic
 
