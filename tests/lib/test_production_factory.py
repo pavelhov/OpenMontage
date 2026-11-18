@@ -3038,7 +3038,8 @@ def test_motion_reference_evidence_never_adds_factory_review_gate(neutral_packag
     assert file_bytes(root) == before
 
 
-def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None, public_layout=False, transitive=False):
+def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None,
+                         public_layout=False, transitive=False, generated_identity=False):
     """Legacy incompatible synthetic activation, complete current board evidence."""
     from lib import production_boards as boards
     root, package, bind = neutral_package
@@ -3093,6 +3094,15 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
         if cast_bearing:
             authored['cast'] = shot['cast_ids']
         package['shots'].append(authored)
+    if generated_identity:
+        node_by_id['other']['role'] = 'identity_reference'
+        for asset in template['assets']:
+            if asset['id'] in {'start', 'other', 'end'}:
+                asset['cast_ids'].append('new-cast')
+            if asset['id'] == 'other':
+                asset['role'] = 'identity_reference'
+        for shot in template['shots'][:2]:
+            shot['cast_ids'].append('new-cast')
     request.prepare_package(root, bind(package))
     kwargs = standing_treatment_fixture(root, treatment='frame_conditioned')
     setup = json.loads((root / kwargs['standing_setup']['path']).read_text()); setup.pop('authorization')
@@ -3156,9 +3166,11 @@ def test_frame_conditioned_prospective_activation_allows_pending_board_observati
     assert all(a.get('preparation_pending') for a in contract['assets'])
 
 
-def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layout=False, transitive=False):
+def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layout=False,
+                          transitive=False, generated_identity=False):
     from lib import openart_mcp as mcp, openart_mcp_jobs as mcp_jobs
-    root = frame_shapes_fixture(neutral_package, monkeypatch, cast_bearing=True, public_layout=public_layout, transitive=transitive)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, cast_bearing=True, public_layout=public_layout,
+                                transitive=transitive, generated_identity=generated_identity)
     contract = execution.load_shot_contract(root)
     assert [s['duration_seconds'] for s in contract['shots']] == [5]*4
     frame_sources = {}
@@ -3217,6 +3229,11 @@ def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layo
             'members': [{key: a[key] for key in ('sha256', 'role', 'cast_ids')}
                 for a in contract['assets'] if a['role'] == 'identity_reference'
                 and set(a['cast_ids']).intersection(shot['cast_ids'])]}]
+        if generated_identity:
+            # Derive exactly the members actually carried by this generated frame.
+            review.pop('composite_boards')
+            packet = request.source_packet(root, sid, provider=provider, native=native)
+            review = request._bind_preparation_review(inputs, packet, compiled, review)
         write(root, 'artifacts/compiled_request-frame-'+sid+'.json', compiled)
         write(root, 'artifacts/preparation_review-frame-'+sid+'.json', review)
         assert request.validate_preparation(inputs, native, profile)['compiled_sha256'] == request.digest(compiled)
@@ -3245,6 +3262,23 @@ def test_frame_carrier_inherits_only_authenticated_declared_ancestor_sources(neu
     frame = prepared['s2'][3]['source_binding']['frame_input']
     sources = pa._generated_carrier_sources(root, boards.load_board_pack(root), frame)
     assert 'cast' in sources and 'start' in sources and 'second-cast' not in sources
+
+
+@pytest.mark.parametrize('provider', ['grok_cli', 'openart_mcp'])
+def test_same_run_identity_uses_earlier_origin_and_leaves_supplied_cast_independent(
+        neutral_package, monkeypatch, guided_observations, provider):
+    root, prepared = prepared_frame_shapes(neutral_package, monkeypatch, provider,
+                                           transitive=True, generated_identity=True)
+    before = file_bytes(root)
+    for sid in ('s1', 's2', 's3', 's4'):
+        inputs, native, profile, _, _ = prepared[sid]
+        assert len(pa.lock_proof(root, sid, inputs=inputs, native=native, profile=profile)) == 64
+    assert file_bytes(root) == before
+
+
+def test_unrelated_generated_identity_cannot_supply_new_cast_to_earlier_board(neutral_package, monkeypatch):
+    with pytest.raises(pa.AutonomyError, match='implicit locked source/cast other is absent'):
+        prepared_frame_shapes(neutral_package, monkeypatch, 'grok_cli', generated_identity=True)
 
 
 @pytest.mark.parametrize('defect', ['ancestor_bytes', 'original_snapshot', 'undeclared_edge',

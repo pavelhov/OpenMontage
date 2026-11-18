@@ -464,6 +464,13 @@ Independent staged shots are the default for cutaways, reactions and later
 moments. Shared identity references preserve identity without creating a video
 dependency. Declare an outgoing-frame dependency only for genuine continuous
 action; an illustration of an intended endpoint is not an outgoing video frame.
+
+For a new cast member introduced in a starting frame, a later identity image
+may be generated from that exact reviewed frame. Current original-image
+provenance establishes the direction of that dependency. When the shot already
+uses its supplied identity anchors for all affected cast, an unrelated same-run
+identity image does not need to be an input. Explicit cast and source locks still
+apply.
 The existing producer dispatches eligible independent originals while others
 render and after an unrelated original fails. Do not infer dependencies merely
 from chronological story order or rewrite frozen historical requests.
