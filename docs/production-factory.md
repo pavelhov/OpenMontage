@@ -688,8 +688,13 @@ repeat revalidates it without creating another registration or delivery cut.
 To open with a misleading excerpt and reveal the same event later, supply an
 `opening_excerpt` with `shot_id` and `end_seconds` on the existing first-cut
 compose or delivery call. The engine places the first part of that current
-project clip at time zero and keeps its full placement in the planned order.
+clip at time zero and keeps its full placement in the planned order.
 The retained cut binds both placements to the same output hash and records the
 excerpt's source endpoint. Use a shorter interval than the full clip and choose
 it after examining the footage. Pass the choice to each comparison export that
 uses it. This is a local edit of one original.
+
+Use `cutaway` with `shot_id`, `insert_shot_id`, and `at_seconds` to place a
+current insert between the two portions of a continuous performance. Choose
+the split from the actual footage. The cut records both intervals and their
+common source. These edits can use a validated existing compilation source.

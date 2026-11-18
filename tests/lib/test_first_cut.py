@@ -89,6 +89,45 @@ def test_opening_excerpt_replays_exact_later_source_through_delivery(p, monkeypa
     assert plain['first_cut'] != result['first_cut'] and len(plain['clips']) == 2
 
 
+@needs_ff
+def test_cutaway_splits_one_source_without_extra_source_time(p, monkeypatch):
+    p.generate('entry')
+    entry = draft.first_cut_candidates(p.root)[0]
+    monkeypatch.setattr(subprocess, 'run', REAL_RUN)
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
+    sources = [lavfi(p.root / f'assets/video/{name}.mp4', color, freq)
+               for name, color, freq in [('curb', 'red', 440), ('insert', 'blue', 660), ('table', 'green', 880)]]
+    candidates = [{**entry, 'shot_id': path.stem, 'duration_seconds': 1.0,
+                   'output': {'path': str(path.relative_to(p.root)), 'sha256': file_sha256(path)}}
+                  for path in sources]
+    monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: copy.deepcopy(candidates))
+    compose = VideoCompose().execute
+    captured = []
+
+    def observe(inputs):
+        captured.extend(inputs['edit_decisions']['cuts'])
+        return compose(inputs)
+
+    edits = {'opening_excerpt': {'shot_id': 'curb', 'end_seconds': 0.3},
+             'cutaway': {'shot_id': 'table', 'insert_shot_id': 'insert', 'at_seconds': 0.4}}
+    cut = draft.deliver_standalone(p.root, compose=observe, **edits)
+    assert cut['cut_status'] == 'complete'
+    assert cut['currency'] == {'status': 'current', 'reasons': []}
+    assert cut['technical']['duration_seconds'] == pytest.approx(3.3, abs=0.05)
+    clips = cut['clips']
+    assert [c['shot_id'] for c in clips] == ['curb', 'curb', 'table', 'insert', 'table']
+    assert clips[2]['output'] == clips[4]['output']
+    assert clips[2]['source_end_seconds'] == clips[4]['source_start_seconds'] == 0.4
+    assert [(c['in_seconds'], round(c['out_seconds'], 3)) for c in captured] == [
+        (0, 0.3), (0, 1), (0, 0.4), (0, 1), (0.4, 1)]
+    assert draft.deliver_standalone(p.root, compose=observe, **edits)['first_cut'] == cut['first_cut']
+    with pytest.raises(ValueError, match='split inside'):
+        draft.deliver_standalone(p.root, cutaway={**edits['cutaway'], 'at_seconds': 1})
+    for at in (0.001, 0.990):
+        with pytest.raises(ValueError, match='visible footage'):
+            draft.deliver_standalone(p.root, cutaway={**edits['cutaway'], 'at_seconds': at})
+
+
 def test_parallel_standalone_delivery_reuses_one_retained_operation(p, monkeypatch):
     import contextlib
     import threading

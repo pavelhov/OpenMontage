@@ -36,6 +36,10 @@ Do not optimize only for information density.
 If a look, line, or gesture is doing the work, let it live. Do not over-cover it with extra inserts.
 Give the reveal time to register, then cut to the consequence or next decision.
 Let a confession or meaningful silence play at its natural pace.
+Keep a line and its immediate reaction in one performance. If the payoff
+depends on small physical evidence, stage it clearly and use a brief insert.
+Return to the same performance for the response. For a replay, use the exact
+earlier frames so the edit itself tells the viewer what changed.
 Keep each important ownership transfer readable through its completed new owner,
 and preserve the physical payoff's contact → consequence before cutting to the
 reaction or victory. Editing cannot imply a missing transfer or contact happened;
