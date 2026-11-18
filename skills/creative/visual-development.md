@@ -241,7 +241,10 @@ identifiers. Keep a necessary
 bystander outside the active footprint, with visible floor/support separation.
 The relevant hands/contacts read. Stage decisive grips, snags, choices and losses
 before completion so the motion can show their cause; match expressions to the
-character's current knowledge and emotional progression. For a vertical 9:16
+character's current knowledge and emotional progression. If a reveal or reversal
+requires a new actor position and camera setup, stage the resulting picture as
+its own start. Connect the two readable states with a cut where the intervening
+movement adds no story information. For a vertical 9:16
 brief, explicitly say **vertical 9:16** in every starting-image prompt. Choose the
 shot scale the action needs and keep that shot's essential bodies, props and
 contacts inside the frame; a deliberate close or medium shot may crop what does
@@ -281,13 +284,14 @@ canonical shot fields,
 keep exact spoken words in dialogue, nonverbal sounds in sound direction and
 motion in action; do not repeat the line in each. Preserve required source
 coverage and every intended utterance, then use the compiler's prompt unchanged.
-Let the actual frame carry detailed appearance, while concise hard-to-infer identity,
-silhouette and material traits stay in existing invariants (`shots[].preserve` for
-shootable packages), which reach the motion prompt. Match these to the selected
-anchor and actual frame; names plus “consistent appearance” do not specify them.
-Carry those traits across necessary internal cuts without copying a full portrait
-description into each action. Avoid needless angle reversals, close-ups and headwear
-handling while preserving brisk action and story-relevant cuts.
+Let the actual frame carry detailed appearance. Keep concise, hard-to-infer
+identity, silhouette, body mechanics and prop construction or ownership locks in
+existing invariants (`shots[].preserve` for shootable packages). Match them to the
+selected anchor and frame. These clauses reach the motion prompt, so author them
+per shot. Omit unused cast and props from the shot cast, board and invariants.
+Retain required voice-only cast bindings and mark their dialogue offscreen.
+Carry consequential traits across necessary internal cuts. Avoid needless angle
+reversals, close-ups and headwear handling while preserving story-relevant cuts.
 Describe the relevant body/material mechanic and choose compatible poses: a
 single rigid face-and-torso form rotates as one piece, with limbs moving at its
 existing joints; it cannot stay horizontal while independently raising its face.

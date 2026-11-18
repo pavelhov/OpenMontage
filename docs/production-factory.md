@@ -677,3 +677,12 @@ are retained. Interrupted updates preserve a complete old or new current binding
 and can retry. Earlier cuts continue to bind their original source records and
 media copies. Omitting `source_clips` reads the current binding, and an exact
 repeat revalidates it without creating another registration or delivery cut.
+
+To open with a misleading excerpt and reveal the same event later, supply an
+`opening_excerpt` with `shot_id` and `end_seconds` on the existing first-cut
+compose or delivery call. The engine places the first part of that current
+project clip at time zero and keeps its full placement in the planned order.
+The retained cut binds both placements to the same output hash and records the
+excerpt's source endpoint. Use a shorter interval than the full clip and choose
+it after examining the footage. Pass the choice to each comparison export that
+uses it. This is a local edit of one original.

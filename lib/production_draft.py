@@ -807,6 +807,21 @@ def _title_cards_intact(root, record):
                for card in record.get('title_cards', []))
 
 
+def _with_opening_excerpt(clips, excerpt):
+    if excerpt is None:
+        return clips
+    if not isinstance(excerpt, dict) or set(excerpt) != {'shot_id', 'end_seconds'}:
+        raise ValueError('opening excerpt requires shot_id and end_seconds')
+    end = excerpt['end_seconds']
+    source = next((clip for clip in clips if clip['shot_id'] == excerpt['shot_id']), None)
+    if (source is None or 'source_project' in source or type(end) not in (int, float)
+            or not 0 < end < source['duration_seconds']
+            or not 0 < round(end, 3) < round(source['duration_seconds'], 3)):
+        raise ValueError('opening excerpt must be a shorter prefix of a playable project shot')
+    end = round(end, 3)
+    return [{**source, 'duration_seconds': end, 'source_end_seconds': end}, *clips]
+
+
 def _compose_bindings(root, clips, export_profile, title_cards=()):
     """Exact inputs a compose intent binds: current clip bytes and profile.
 
@@ -816,6 +831,7 @@ def _compose_bindings(root, clips, export_profile, title_cards=()):
     operation digests are unchanged.
     """
     bindings = {'clips': [{'shot_id': row['shot_id'], 'attempt_id': row['attempt_id'], 'output': row['output'],
+                           **({'source_end_seconds': row['source_end_seconds']} if 'source_end_seconds' in row else {}),
                            **({'source_project': row['source_project']} if 'source_project' in row else {})}
                           for row in clips],
                 'export_profile': export_profile, 'audio': None}
@@ -836,11 +852,11 @@ def _clip_media_bindings(clips, *, placed=False, title_cards=()):
     before = {card['before_shot_id']: card['master_end'] - card['master_start'] for card in title_cards}
     cursor, bindings = 0.0, []
     for clip in clips:
-        if not placed:
+        if not placed and 'source_end_seconds' not in clip:
             cursor = round(cursor + before.get(clip['shot_id'], 0), 3)
         start = clip['master_start'] if placed else cursor
         end = clip['master_end'] if placed else round(cursor + clip['duration_seconds'], 3)
-        bindings.append({key: clip[key] for key in ('shot_id', 'attempt_id', 'output', 'source_project')
+        bindings.append({key: clip[key] for key in ('shot_id', 'attempt_id', 'output', 'source_project', 'source_end_seconds')
                          if key in clip} | {'master_start': round(start, 3), 'master_end': end})
         cursor = end
     return bindings
@@ -898,7 +914,7 @@ def _render_binding(profile, compose):
 @_write
 @_delivery_serialized
 def compose_first_cut(project_dir, *, compose=None, export_profile=None, operation_id=None,
-                      title_cards=None, source_clips=None, reuse_matching_export=False):
+                      title_cards=None, source_clips=None, reuse_matching_export=False, opening_excerpt=None):
     """Render a versioned preview from current candidates and record it immutably.
 
     ``export_profile`` (explicit media profile name) is validated before any
@@ -917,7 +933,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     ``title_cards`` inserts short silent edit-only cards before named shots
     (None keeps the latest cut's cards, [] removes them). ``source_clips``
     registers exact external completion clips for shots this project cannot
-    place; registrations persist for later calls."""
+    place; registrations persist for later calls. An optional ``opening_excerpt``
+    places a prefix of one current project shot before the normal sequence."""
     from lib import production_execution as execution
     from lib.shot_contract import contract_digest
     from lib.events import emit_event
@@ -934,7 +951,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         _register_source_clips(root, source_clips)
     cards = _resolve_title_cards(root, title_cards)
     rows = first_cut_candidates(root)
-    clips = [row for row in rows if row['status'] == 'candidate']
+    clips = _with_opening_excerpt([row for row in rows if row['status'] == 'candidate'], opening_excerpt)
     missing = [row for row in rows if row['status'] == 'missing']
     placed_shots = {row['shot_id'] for row in clips}
     if any(card['before_shot_id'] not in placed_shots for card in cards):
@@ -1010,7 +1027,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     cursor, placed, placed_cards = 0.0, [], []
     by_shot = {card['before_shot_id']: card for card in cards}
     for row in clips:
-        card = by_shot.get(row['shot_id'])
+        card = by_shot.get(row['shot_id']) if 'source_end_seconds' not in row else None
         if card is not None:
             card_path = directory / f"title-{row['shot_id']}.mp4"
             if not card_path.is_file():
@@ -1024,6 +1041,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         placed.append({'shot_id': row['shot_id'], 'attempt_id': row['attempt_id'], 'output': row['output'],
                        'master_start': round(start, 3), 'master_end': cursor,
                        'review': row['review'], 'findings': row['findings'],
+                       **({'source_end_seconds': row['source_end_seconds']} if 'source_end_seconds' in row else {}),
                        **({'source_project': row['source_project']} if 'source_project' in row else {})})
     segments = sorted([*placed, *placed_cards], key=lambda item: item['master_start'])
     segment_count = len(segments)
@@ -1075,9 +1093,11 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
             if profile is None:
                 metadata['compose_target'] = {'width': first['width'], 'height': first['height'], 'fit': 'pad'}
             edit = {'version': '1.0', 'render_runtime': 'ffmpeg',
-                    'cuts': [{'id': item.get('shot_id') or 'title-' + item['before_shot_id'],
+                    'cuts': [{'id': ('opening-' + item['shot_id'] if 'source_end_seconds' in item
+                                     else item.get('shot_id') or 'title-' + item['before_shot_id']),
                               'source': str(root / item['output']['path']), 'in_seconds': 0,
-                              'out_seconds': item['master_end'] - item['master_start']} for item in segments],
+                              'out_seconds': item.get('source_end_seconds', item['master_end'] - item['master_start'])}
+                             for item in segments],
                     'metadata': metadata}
             inputs = {'operation': 'compose', 'edit_decisions': edit, 'output_path': str(output)}
             if profile is not None:
@@ -1123,6 +1143,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
               'render_error': error, 'render_log': log}
     if placed_cards:
         record['title_cards'] = placed_cards
+    if opening_excerpt is not None:
+        record['opening_excerpt'] = {'shot_id': clips[0]['shot_id'], 'end_seconds': clips[0]['source_end_seconds']}
     if export_profile is not None:
         record['export_profile'] = export_profile
     if render_binding is not None:
@@ -1145,7 +1167,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
 @_write
 @_delivery_serialized
 def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, compose=None,
-                       title_cards=None, source_clips=None, reuse_matching_export=False):
+                       title_cards=None, source_clips=None, reuse_matching_export=False, opening_excerpt=None):
     """Engine-only saved draft cut from current candidates; no Studio, Drive or account.
 
     Idempotent per ``operation_id`` (default derives from current clip and
@@ -1160,11 +1182,12 @@ def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, c
         if export_profile is not None:
             from lib.media_profiles import get_profile
             get_profile(export_profile)
-        clips = [row for row in first_cut_candidates(root) if row['status'] == 'candidate']
+        clips = _with_opening_excerpt([row for row in first_cut_candidates(root)
+                                       if row['status'] == 'candidate'], opening_excerpt)
         operation_id = 'deliver-' + execution._digest(_compose_bindings(root, clips, export_profile, cards))[:24]
     cut = compose_first_cut(root, compose=compose, title_cards=cards,
                             export_profile=export_profile, operation_id=operation_id,
-                            reuse_matching_export=reuse_matching_export)
+                            reuse_matching_export=reuse_matching_export, opening_excerpt=opening_excerpt)
     binding = {'path': _rel(root, cut['path']), 'sha256': cut['sha256']}
     status = first_cut_media_status(root, binding)
     return {'status': 'cut_saved', **first_cut_outcome(root, binding), 'currency': status,
@@ -1269,7 +1292,11 @@ def _cut_reasons(root, cut, *, include_findings=True):
     current_findings = None
     if not reasons:
         candidates = first_cut_candidates(root)
-        current_clips = [row for row in candidates if row['status'] == 'candidate']
+        try:
+            current_clips = _with_opening_excerpt([row for row in candidates if row['status'] == 'candidate'],
+                                                  record.get('opening_excerpt'))
+        except ValueError:
+            current_clips = []
         if (_clip_media_bindings(current_clips, title_cards=record.get('title_cards', []))
                 != _clip_media_bindings(record['clips'], placed=True)):
             reasons.append('candidate_bindings_changed')
@@ -1332,6 +1359,7 @@ def disclosure_clip_map(record):
     External completion clips also name their source project."""
     return [{'number': index, 'shot_id': clip['shot_id'], 'attempt_id': clip['attempt_id'],
              'output': clip['output'], 'master_start': clip['master_start'], 'master_end': clip['master_end'],
+             **({'source_end_seconds': clip['source_end_seconds']} if 'source_end_seconds' in clip else {}),
              **({'source_project': clip['source_project']} if 'source_project' in clip else {})}
             for index, clip in enumerate(record['clips'], 1)]
 

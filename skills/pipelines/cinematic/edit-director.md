@@ -18,8 +18,9 @@ This stage turns the beat map into a paced cinematic timeline. Rhythm and restra
 
 Inspect the actual footage and assembled story context. Under existing local-edit
 authority, trim idle holds, repeated looks and redundant setup before choosing
-selective retiming. Omit an empty gap between useful events with separate
-retained intervals; speeding the whole span leaves that gap in the story.
+selective retiming. Shorten entrances and repeated movement once the viewer can
+read who is acting and what has changed. Use separate retained intervals to
+remove empty gaps between useful events.
 
 Cuts should follow:
 
@@ -33,6 +34,8 @@ Do not optimize only for information density.
 ### 2. Protect Strong Moments
 
 If a look, line, or gesture is doing the work, let it live. Do not over-cover it with extra inserts.
+Give the reveal time to register, then cut to the consequence or next decision.
+Let a confession or meaningful silence play at its natural pace.
 Keep each important ownership transfer readable through its completed new owner,
 and preserve the physical payoff's contact → consequence before cutting to the
 reaction or victory. Editing cannot imply a missing transfer or contact happened;

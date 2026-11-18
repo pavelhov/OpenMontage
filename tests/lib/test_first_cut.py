@@ -56,6 +56,39 @@ def fake_compose(inputs):
     return ToolResult(success=False, error='synthetic render failure')
 
 
+@needs_ff
+def test_opening_excerpt_replays_exact_later_source_through_delivery(p, monkeypatch):
+    p.generate('entry')
+    entry = draft.first_cut_candidates(p.root)[0]
+    monkeypatch.setattr(subprocess, 'run', REAL_RUN)
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
+    sources = [lavfi(p.root / f'assets/video/{name}.mp4', color, frequency)
+               for name, color, frequency in [('entry', 'red', 440), ('reveal', 'blue', 660)]]
+    candidates = [{**entry, 'shot_id': path.stem, 'duration_seconds': 1.0,
+                   'output': {'path': str(path.relative_to(p.root)), 'sha256': file_sha256(path)}}
+                  for path in sources]
+    monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: copy.deepcopy(candidates))
+    spec = {'shot_id': 'reveal', 'end_seconds': 0.4}
+    result = draft.deliver_standalone(p.root, opening_excerpt=spec)
+    assert result['cut_status'] == 'complete'
+    assert result['currency'] == {'status': 'current', 'reasons': []}
+    assert result['technical']['duration_seconds'] == pytest.approx(2.4, abs=0.04)
+    prefix, middle, reveal = result['clips']
+    assert [item['shot_id'] for item in result['clips']] == ['reveal', 'entry', 'reveal']
+    assert prefix['output'] == reveal['output'] != middle['output']
+    assert prefix['source_end_seconds'] == prefix['master_end'] == 0.4
+    assert reveal['master_start'] == 1.4 and 'source_end_seconds' not in reveal
+    assert draft.deliver_standalone(p.root, opening_excerpt=spec)['first_cut'] == result['first_cut']
+    for end in (1, 0, True, float('nan'), 0.9999):
+        with pytest.raises(ValueError, match='shorter prefix'):
+            draft.deliver_standalone(p.root, opening_excerpt={**spec, 'end_seconds': end})
+    candidates[1]['duration_seconds'] = 0.3
+    assert 'candidate_bindings_changed' in draft.first_cut_media_status(p.root, result['first_cut'])['reasons']
+    candidates[1]['duration_seconds'] = 1.0
+    plain = draft.deliver_standalone(p.root)
+    assert plain['first_cut'] != result['first_cut'] and len(plain['clips']) == 2
+
+
 def test_parallel_standalone_delivery_reuses_one_retained_operation(p, monkeypatch):
     import contextlib
     import threading
