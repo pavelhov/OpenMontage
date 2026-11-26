@@ -730,12 +730,15 @@ class VideoStitch(BaseTool):
                 geometry_issue = delivery_geometry_issue(out_width, out_height, delivery)
                 if geometry_issue:
                     return ToolResult(success=False, error=geometry_issue)
-                timing_issue = delivery_timing_issue(
-                    str(output_path),
-                    delivery=delivery,
-                )
-                if timing_issue:
-                    return ToolResult(success=False, error=timing_issue)
+                # Geometry-only targets may use the concat demuxer. Apply the
+                # social timing checks only when that delivery contract applies.
+                if delivery_timing:
+                    timing_issue = delivery_timing_issue(
+                        str(output_path),
+                        delivery=delivery,
+                    )
+                    if timing_issue:
+                        return ToolResult(success=False, error=timing_issue)
 
             return ToolResult(
                 success=True,

@@ -62,8 +62,15 @@ def test_profile_flags_preserve_caller_settings(tmp_path, monkeypatch, operation
         assert command[command.index("-map") + 1] == "0:v"
         assert "1:a" in command and "-shortest" in command
     if profile == "tiktok_720p":
+        if operation == "encode":
+            fit = command[command.index("-vf") + 1]
+            assert "-s" not in command
+            assert fit.startswith("scale=") and "*dar" in fit and "/dar" in fit
+            assert ",setsar=1,pad=720:1280:" in fit
+        else:
+            assert command[command.index("-s") + 1] == "720x1280"
         for option, value in (
-            ("-s", "720x1280"), ("-r", "30"), ("-bf", "0"),
+            ("-r", "30"), ("-bf", "0"),
             ("-force_key_frames", "0"), ("-movflags", "+faststart"),
         ):
             assert command[command.index(option) + 1] == value

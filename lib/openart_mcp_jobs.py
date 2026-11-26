@@ -1250,12 +1250,16 @@ def _validate_upload_transport_error(root, batch, observed_error):
     closed_transport = len(content) == 1 and text == (
         'tool call error: tool call failed for `codex_apps/openart.openart_upload_import`'
         '\n\nCaused by:\n    Transport closed')
+    # The exact file-send template only varies by the retained snapshot path.
+    # A denial word or status-like digits in that path are not an HTTP denial.
+    denied = not file_send_failure and any(term in text.lower() for term in (
+        'denied', 'policy', 'rejected', 'forbidden', 'unauthorized', 'permission', '401', '403'))
     if (observation.get('tool_name') != envelope['tool'] or observation.get('arguments') != envelope['arguments']
             or envelope['tool'] != 'mcp__codex_apps__openart_openart_upload_import'
             or error.get('isError') is not True or set(error) != {'isError', 'content'}
             or not content or any(not isinstance(row, dict) or row.get('type') != 'text' for row in content)
             or not (http_send_failure or file_send_failure or closed_transport)
-            or any(term in text.lower() for term in ('denied', 'policy', 'rejected', 'forbidden', 'unauthorized', 'permission', '401', '403'))):
+            or denied):
         _fail('upload_retry_invalid', 'only an exact evidenced source-upload HTTP send failure or closed transport permits this retry')
 
 

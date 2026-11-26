@@ -56,6 +56,9 @@ class LocalConcatQuotedPathTests(unittest.TestCase):
             "auto_normalize": normalize, "target_resolution": "32x32", "target_fps": 20,
         })
         self.assert_output(result, output, 8)
+        self.assertEqual(result.data["method"], "concat_demuxer")
+        self.assertFalse(result.data["delivery_timing_gate"])
+        self.assertEqual(result.data["delivery_geometry"]["source"], "target_resolution")
 
     def test_remove_silence_in_apostrophe_output_directory(self):
         self.cut("Rudy's edits")

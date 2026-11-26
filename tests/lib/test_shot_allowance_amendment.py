@@ -177,13 +177,22 @@ def test_unknown_or_invalid_exact_shot_limits_write_nothing(tmp_path, limits):
     lambda s: s['provider_accounts'].update(grok_cli='different-account'),
     lambda s: s['providers'][0].update(id='different-route'),
     lambda s: s['approved_source_sha256'].append('0' * 64),
-    lambda s: s['native_images'].update(image_allowance=37),
     lambda s: s['flex'].clear(), lambda s: s['checkpoint_stages'].clear()])
 def test_shot_amendment_cannot_expand_other_protected_terms(tmp_path, change):
     kwargs, activated = fixture(tmp_path)
     candidate = successor(tmp_path, kwargs['standing_setup'], change=change)
     frozen = file_bytes(tmp_path)
     with pytest.raises(pa.StandingSetupRequired, match='changes only'):
+        amend(tmp_path, activated, kwargs['standing_setup'], candidate)
+    assert file_bytes(tmp_path) == frozen
+
+
+def test_retired_shot_expansion_cannot_piggyback_on_image_allowance_amendment(tmp_path):
+    kwargs, activated = fixture(tmp_path)
+    candidate = successor(tmp_path, kwargs['standing_setup'],
+                          change=lambda setup: setup['native_images'].update(image_allowance=37))
+    frozen = file_bytes(tmp_path)
+    with pytest.raises(pa.StandingSetupRequired, match='named-shot attempt expansion is retired'):
         amend(tmp_path, activated, kwargs['standing_setup'], candidate)
     assert file_bytes(tmp_path) == frozen
 

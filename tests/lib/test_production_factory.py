@@ -2231,10 +2231,12 @@ def test_upload_third_transfer_keeps_both_errors_counts_and_resolves_receipt(tmp
     'generation_result', 'access_denial', 'earlier_error', 'source', 'snapshot', 'account', 'cap', 'fourth'])
 def test_upload_third_transfer_rejects_unbound_errors_changes_and_exhaustion(tmp_path, fixture_observations, monkeypatch, defect):
     from lib import openart_mcp as mcp, openart_mcp_jobs as jobs
-    root = tmp_path/'third-upload'
+    # Status-like digits inside the exact frozen filename are not a denial.
+    root = tmp_path/'third-upload-401-403'
     args, upload, first_error = retryable_upload_fixture(root, max_batches=2 if defect == 'cap' else 4,
         error_kind='openai_files')
-    jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=first_error)
+    retried = jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=first_error)
+    assert retried['generation_enabled'] is False
     value = json.loads((root/first_error['path']).read_text())
     if defect == 'wrong_tool': value['tool_name'] = 'mcp__codex_apps__openart_openart_generate_video'
     elif defect == 'wrong_project': value['arguments']['projectId'] = 'foreign'
@@ -2248,13 +2250,15 @@ def test_upload_third_transfer_rejects_unbound_errors_changes_and_exhaustion(tmp
     elif defect == 'snapshot': Path(upload['arguments']['files'][0]).write_bytes(b'SYNTHETIC changed snapshot')
     elif defect == 'account': monkeypatch.setattr(mcp, 'account_summary', lambda: {'uid_sha256': 'f'*64})
     elif defect == 'fourth':
-        jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=second_error)
+        final_retry = jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=second_error)
+        assert final_retry['generation_enabled'] is False
         second_error = write(root, 'notes/SYNTHETIC-third-upload-error.json', value)
         assert pa._standing_upload_batch_count(root, 'openart_mcp') == 3
     before = file_bytes(root)
     with pytest.raises(ValueError):
         jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=second_error)
     assert file_bytes(root) == before
+    assert not list((root/'openart_mcp/attempts').glob('*'))
 
 
 @pytest.mark.parametrize('changed', ['first_error', 'second_error', 'invocation', 'receipt_invocation'])
