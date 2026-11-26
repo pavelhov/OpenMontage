@@ -77,9 +77,13 @@ Discover the registry and call `registry.provider_menu_summary()` first. Present
 its human-ready capability ratios, configured routes, setup offers, runtime warnings,
 account/dispatch readiness and exact native-control limitations. Use `provider_menu()`
 only for necessary per-tool detail; `support_envelope()` is a debugging firehose.
-Read the selected manifest's required/fallback tools and report passed, degraded or
-blocked before production. Do not hardcode models, credential names, prices or setup
-URLs: use registry contracts and `install_instructions`.
+Check the selected manifest's required tools and their fallbacks. For each stage,
+pass `get_stage_tools(manifest, stage)` to `registry.capability_coverage()` and
+`registry.uncovered_capabilities()` so optional selectors also count. Report
+uncovered capabilities as degraded when the treatment can proceed without them
+or blocked when the approved delivery depends on them. Report passed, degraded,
+or blocked before production. Use registry contracts and `install_instructions`
+for models, credential names, prices, and setup URLs.
 
 Offer simple setup when useful and honor a decline. Restricted shared-installation
 users get administrator setup requests, never instructions to add personal keys.
@@ -153,6 +157,8 @@ completeness and eligibility; the producer/reviewer supplies semantic judgment.
 
 Initialize `projects/<kebab-case-id>/` with `lib.checkpoint.init_project`, then
 `python -m backlot open <id>`. Board failure is nonfatal: it is an observer.
+For episodic work, the optional `series` label groups projects in the Backlot
+library without changing their IDs or paths.
 All outputs, including atelier/HyperFrames artifacts and explicit `output_path`,
 belong under that project's `artifacts/`, `assets/` and `renders/`; root/temp media
 is invisible to its board. New generation in strict manifest pipelines uses
@@ -256,6 +262,11 @@ routes/models/account/billing, protected locks, flex, caps and activation eviden
 under the CLI/MCP authority owners. Unknown-cost OpenArt is a distinct explicitly
 acknowledged no-enforceable-ceiling mode; exact-quote approval never migrates into it.
 
+For proposals awaiting human approval, keep the checkpoint `awaiting_human` and
+leave the runtime lock unset until approval. Human-approved completion requires
+`approved` or `approved_with_changes` in the proposal packet and a locked runtime.
+Standing-policy completion follows its retained authority and evidence rules.
+
 ## Communication Protocol
 
 Canonical JSON artifacts, manifests, schemas and checkpoints are the shared contract.
@@ -282,6 +293,9 @@ a music menu, generated track or second master into every episode. Never silentl
 drop approved narration/music; output audio still needs honest review.
 
 Choose style from current playbooks, with taste-direction for custom/hero work.
+For generated physical-product ads, launch films, or promos featuring a specific
+SKU, also use the [commercial-product-video](skills/creative/commercial-product-video.md)
+guidance for product references, continuity, and final-cut review.
 Hand-drawn doodles route to [Ink Theater](skills/creative/ink-theater.md): animation
 for illustration/contraptions, character-animation for mocap acting; supplied drawings
 use [animated-drawing](skills/creative/animated-drawing.md). Choose named mocap clips,

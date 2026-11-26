@@ -245,7 +245,9 @@ class HyperFramesCompose(BaseTool):
     #   {"version": "0.4.5"}   → package resolves
     #   {"error": "<short>"}   → resolution failed (offline, unpublished, etc.)
     # We cache per-process so the first call pays ~2-5s and subsequent calls
-    # (get_info spam from the registry) are free.
+    # (get_info spam from the registry) are free. Only definitive answers are
+    # cached — a timeout or network error is retried on the next call so one
+    # slow registry round-trip cannot poison the rest of the run.
     _npm_resolve_cache: Optional[dict[str, str]] = None
     _cli_probe_cache: Optional[dict[str, str]] = None
     _cli_command_cache: Optional[tuple[str, ...]] = None
@@ -292,9 +294,9 @@ class HyperFramesCompose(BaseTool):
     def _resolve_npm_package(cls) -> dict[str, str]:
         """Read the installed CLI version first, falling back to npm metadata.
 
-        Local readiness must not depend on registry access. Version success
-        still requires a separate doctor check before reporting availability.
-        Cache the result for repeated registry queries in this process.
+        A directly installed CLI takes precedence. Otherwise check the local
+        npx cache before contacting the registry. Version success still needs
+        a separate doctor check before reporting runtime availability.
         """
         if cls._npm_resolve_cache is not None:
             return cls._npm_resolve_cache
@@ -318,6 +320,12 @@ class HyperFramesCompose(BaseTool):
                 }
             return cls._npm_resolve_cache
 
+        cached = cls._cached_cli_version()
+        if cached:
+            cls._cli_command_cache = (command[0], "--offline", "--yes", cls._NPM_PACKAGE)
+            cls._npm_resolve_cache = {"version": cached}
+            return cls._npm_resolve_cache
+
         npm = shutil.which("npm")
         if not npm:
             cls._npm_resolve_cache = {"error": "npm not on PATH"}
@@ -331,11 +339,9 @@ class HyperFramesCompose(BaseTool):
                 timeout=5,
             )
         except subprocess.TimeoutExpired:
-            cls._npm_resolve_cache = {"error": "timeout (5s) — offline or slow registry"}
-            return cls._npm_resolve_cache
+            return {"error": "timeout (5s) — offline or slow registry"}
         except (OSError, subprocess.SubprocessError) as e:
-            cls._npm_resolve_cache = {"error": f"npm view failed: {type(e).__name__}"}
-            return cls._npm_resolve_cache
+            return {"error": f"npm view failed: {type(e).__name__}"}
 
         if proc.returncode != 0:
             stderr = (proc.stderr or "").strip()
@@ -344,10 +350,10 @@ class HyperFramesCompose(BaseTool):
                 cls._npm_resolve_cache = {
                     "error": f"npm package `{cls._NPM_PACKAGE}` not found (404)"
                 }
-            else:
-                tail = stderr.splitlines()[-1][:200] if stderr else f"exit {proc.returncode}"
-                cls._npm_resolve_cache = {"error": f"npm view failed: {tail}"}
-            return cls._npm_resolve_cache
+                return cls._npm_resolve_cache
+            # Anything else (ETIMEDOUT, ENOTFOUND, ...) is treated as transient.
+            tail = stderr.splitlines()[-1][:200] if stderr else f"exit {proc.returncode}"
+            return {"error": f"npm view failed: {tail}"}
 
         version = (proc.stdout or "").strip()
         if not version:
@@ -355,6 +361,33 @@ class HyperFramesCompose(BaseTool):
         else:
             cls._npm_resolve_cache = {"version": version}
         return cls._npm_resolve_cache
+
+    @classmethod
+    def _cached_cli_version(cls) -> Optional[str]:
+        """Return the CLI version from the local npx cache, or None.
+
+        `--offline` makes npm fail fast with ENOTCACHED instead of touching
+        the network, so this costs well under a second on a cold cache.
+        """
+        npx = shutil.which("npx")
+        if not npx:
+            return None
+        try:
+            proc = subprocess.run(
+                [npx, "--offline", cls._NPM_PACKAGE, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if proc.returncode != 0:
+            return None
+        lines = (proc.stdout or "").strip().splitlines()
+        version = lines[-1].strip() if lines else ""
+        if re.fullmatch(r"v?\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?", version):
+            return version.removeprefix("v")
+        return None
 
     @classmethod
     def _probe_cli(cls) -> dict[str, str]:
@@ -381,11 +414,10 @@ class HyperFramesCompose(BaseTool):
                 timeout=20,
             )
         except subprocess.TimeoutExpired:
-            cls._cli_probe_cache = {"error": "doctor timed out after 20s"}
-            return cls._cli_probe_cache
+            # Not cached: a slow run says nothing about whether the CLI works.
+            return {"error": "doctor timed out after 20s"}
         except (OSError, subprocess.SubprocessError) as exc:
-            cls._cli_probe_cache = {"error": f"doctor failed: {type(exc).__name__}"}
-            return cls._cli_probe_cache
+            return {"error": f"doctor failed: {type(exc).__name__}"}
 
         if proc.returncode != 0:
             output = "\n".join(filter(None, [proc.stderr, proc.stdout])).strip()

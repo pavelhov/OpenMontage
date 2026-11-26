@@ -160,6 +160,8 @@ def _validate_artifacts_for_stage(
     artifacts: dict[str, Any],
     pipeline_type: str | None = None,
     metadata: Any = None,
+    *,
+    policy_proposal: bool = False,
 ) -> None:
     # Valid stages come from the pipeline manifest (get_pipeline_stages), which
     # can declare stages beyond the 9 canonical ones (e.g. character-animation's
@@ -183,6 +185,25 @@ def _validate_artifacts_for_stage(
             f"Stage {stage!r} with status {status!r} must include "
             f"canonical artifact {required_artifact!r}"
         )
+
+    # A generic proposal can omit its runtime while awaiting a human. A
+    # policy-approved proposal retains the original human decision and must
+    # still name a runtime. Packet-less supplied proposals were handled above.
+    if stage == "proposal" and status == "completed" and "proposal_packet" in artifacts:
+        proposal = artifacts["proposal_packet"]
+        approval = proposal.get("approval") if isinstance(proposal, dict) else None
+        approval_status = approval.get("status") if isinstance(approval, dict) else None
+        if approval_status == "pending" and policy_proposal:
+            plan = proposal.get("production_plan")
+            if not isinstance(plan, dict) or "render_runtime" not in plan:
+                raise CheckpointValidationError(
+                    "A policy-approved proposal checkpoint must lock render_runtime"
+                )
+        elif approval_status not in {"approved", "approved_with_changes"}:
+            raise CheckpointValidationError(
+                "A completed proposal checkpoint must include a proposal_packet "
+                "with approval.status 'approved' or 'approved_with_changes'"
+            )
 
     for artifact_name, artifact_data in artifacts.items():
         if artifact_name not in ARTIFACT_NAMES:
@@ -209,6 +230,8 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> None:
     status = checkpoint.get("status")
     artifacts = checkpoint.get("artifacts")
     pipeline_type = checkpoint.get("pipeline_type")
+    metadata = checkpoint.get("metadata")
+    review = checkpoint.get("review")
 
     valid_stages = (
         set(get_pipeline_stages(pipeline_type)) if pipeline_type
@@ -225,8 +248,17 @@ def validate_checkpoint(checkpoint: dict[str, Any]) -> None:
     if not isinstance(artifacts, dict):
         raise CheckpointValidationError("Checkpoint artifacts must be a dictionary")
 
+    # The schema verifies these bindings' structure. The writer and
+    # prerequisite checks separately revalidate retained policy authority.
+    policy_proposal = (
+        checkpoint.get("human_approved") is False
+        and isinstance(metadata, dict)
+        and "approval_basis" in metadata
+        and isinstance(review, dict)
+        and "preauth" in review
+    )
     _validate_artifacts_for_stage(
-        stage, status, artifacts, pipeline_type, checkpoint.get("metadata"),
+        stage, status, artifacts, pipeline_type, metadata, policy_proposal=policy_proposal,
     )
 
     try:
@@ -301,12 +333,16 @@ def init_project(
     style_playbook: Optional[str] = None,
     governance: str | None = None,
     story_revision: str | None = None,
+    series: Optional[str] = None,
 ) -> Path:
     """Initialize a project workspace with the canonical layout + marker file.
 
     Creates projects/<project_id>/ with the standard subdirectories and writes
     project.json — the marker the Backlot board uses to render a project's
     identity and stage rail before the first checkpoint exists.
+
+    ``series`` optionally groups several projects (episodes of one show) into
+    a single section of the Backlot library. Projects stay flat on disk.
 
     Idempotent: re-running preserves the original created_at and merges fields.
     Returns the project directory.
@@ -344,6 +380,8 @@ def init_project(
     marker["pipeline_type"] = pipeline_type
     if style_playbook is not None:
         marker["style_playbook"] = style_playbook
+    if series is not None:
+        marker["series"] = series
 
     if governance == "strict":
         marker["governance"] = {"version": "1.0", "mode": "strict"}
@@ -868,27 +906,9 @@ def write_checkpoint(
     # integrity for new writes while keeping legacy checkpoints readable.
     _validate_artifact_style_playbooks(artifacts)
 
-    # All policy checkpoint validation must be pure and complete before the
-    # decision-log merger can persist anything, even for malformed caller data.
-    policy_merge = None
-    if policy_approved:
-        try:
-            validate_checkpoint(checkpoint)
-            json.dumps(checkpoint)
-        except (CheckpointValidationError, TypeError, ValueError) as exc:
-            raise CheckpointValidationError(f"GATE VIOLATION: {exc}") from exc
-        if "decision_log" in artifacts:
-            policy_merge = _prepare_policy_decision_log(
-                pipeline_dir / project_id, project_id, artifacts["decision_log"],
-            )
-
-    # Merge decision_log: if this checkpoint carries new decisions,
-    # append them to the project-level decision log file, then write the
-    # reference back into relevant artifacts so downstream consumers can find it.
+    # Add references before validating the full checkpoint. Persist decisions
+    # only after validation, so rejected stage writes leave history intact.
     if "decision_log" in artifacts and isinstance(artifacts["decision_log"], dict):
-        _merge_decision_log(
-            pipeline_dir, project_id, artifacts["decision_log"], policy_merge=policy_merge,
-        )
         log_ref = str(_decision_log_path(pipeline_dir, project_id))
 
         # Write decision_log_ref into proposal_packet and render_report
@@ -906,7 +926,20 @@ def write_checkpoint(
                 else:
                     plan_or_top["decision_log_ref"] = log_ref
 
-    validate_checkpoint(checkpoint)
+    try:
+        validate_checkpoint(checkpoint)
+        serialized = json.dumps(checkpoint, indent=2)
+    except (TypeError, ValueError) as exc:
+        if policy_approved:
+            raise CheckpointValidationError(f"GATE VIOLATION: {exc}") from exc
+        raise
+
+    decision_log = artifacts.get("decision_log")
+    policy_merge = None
+    if policy_approved and isinstance(decision_log, dict):
+        policy_merge = _prepare_policy_decision_log(
+            pipeline_dir / project_id, project_id, decision_log,
+        )
 
     path = _checkpoint_path(pipeline_dir, project_id, stage)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -916,7 +949,11 @@ def write_checkpoint(
     # new one atomically.
     tmp_path = path.with_suffix(".json.tmp")
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(checkpoint, f, indent=2)
+        f.write(serialized)
+    if isinstance(decision_log, dict):
+        _merge_decision_log(
+            pipeline_dir, project_id, decision_log, policy_merge=policy_merge,
+        )
     # Preserve run history: a superseded completed/awaiting_human checkpoint
     # is copied to history/ (stage versioning, gate audit trail, replay).
     _archive_superseded_checkpoint(path, stage)
@@ -967,14 +1004,18 @@ def get_completed_stages(
     """Return list of stages that have a completed checkpoint.
 
     When pipeline_type is provided, only checks stages defined in that
-    pipeline's manifest — preventing false positives from leftover
-    checkpoints of a different pipeline type.
+    pipeline's manifest and requires their recorded pipeline_type to match —
+    preventing false positives from a previous pipeline's shared stages.
     """
     stages_to_check = get_pipeline_stages(pipeline_type)
     completed = []
     for stage in stages_to_check:
         cp = read_checkpoint(pipeline_dir, project_id, stage)
-        if cp and cp.get("status") == "completed":
+        if (
+            cp
+            and cp.get("status") == "completed"
+            and (pipeline_type is None or cp.get("pipeline_type") == pipeline_type)
+        ):
             completed.append(stage)
     return completed
 

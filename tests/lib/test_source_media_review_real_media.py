@@ -1,7 +1,7 @@
 """Regression tests for source_media_review against real media files.
 
 The existing empty-input tests (test_source_media_review_empty.py) never
-reach the real-media path in _probe_video(). That gap hid four contract
+reach the real-media path in _probe_video(). That gap hid five contract
 defects in how the review talks to the analysis tools:
 
 1. frame_sampler was called without the required "strategy" input

@@ -13,8 +13,11 @@ setup(
         "python-dotenv>=1.0",
         "Pillow>=10.0",
         "requests>=2.31",
+        "certifi>=2026.10.19",
         "google-genai>=1.0.0",
         "openai>=2.44.0",
         "spicyapi==0.3.0",
+        "websockets>=14.0",
+        "pythainlp>=5.0",
     ],
 )

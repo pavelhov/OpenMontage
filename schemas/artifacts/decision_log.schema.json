@@ -41,7 +41,8 @@
               "capability_extension",
               "approval_policy",
               "playbook_override",
-              "visual_accuracy_check"
+              "visual_accuracy_check",
+              "approval_policy"
             ],
             "description": "What class of decision this is"
           },

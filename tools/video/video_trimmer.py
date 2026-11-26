@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import time
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,14 @@ class VideoTrimmer(BaseTool):
                     },
                 },
             },
-            "codec": {"type": "string", "default": "copy"},
+            "codec": {
+                "type": "string",
+                "description": (
+                    "Cut defaults to auto (copy at zero, libx264 after a seek). "
+                    "Retained cuts with a reason use the canonical recipe and require "
+                    "a concrete codec. Retime defaults to libx264."
+                ),
+            },
             "reason": {"type": "string", "description": "Reason for a retained local cut"},
             "intervals": {
                 "type": "array",
@@ -103,7 +111,10 @@ class VideoTrimmer(BaseTool):
     )
     retry_policy = RetryPolicy(max_retries=1, retryable_errors=["FFmpeg error"])
     resume_support = ResumeSupport.FROM_START
-    idempotency_key_fields = ["operation", "input_path", "start_seconds", "end_seconds", "speed_factor"]
+    idempotency_key_fields = [
+        "operation", "input_path", "start_seconds", "end_seconds",
+        "speed_factor", "segments", "codec", "intervals", "reason",
+    ]
     side_effects = ["writes video file to output_path"]
     user_visible_verification = ["Play trimmed output and verify cut points"]
 
@@ -137,20 +148,32 @@ class VideoTrimmer(BaseTool):
 
         start_s = inputs.get("start_seconds", 0)
         end_s = inputs.get("end_seconds")
-        codec = inputs.get("codec", "copy")
         output_path = Path(
             inputs.get("output_path", str(input_path.with_stem(f"{input_path.stem}_cut")))
         )
 
-        cmd = [
-            "ffmpeg", "-y",
-            "-i", str(input_path),
-            "-ss", str(start_s),
-        ]
-        if end_s is not None:
-            cmd.extend(["-to", str(end_s)])
+        if "reason" in inputs:
+            # A retained cut's argv and bytes are replayed during provenance
+            # validation. Keep that recipe stable for historical and new cuts.
+            codec = inputs.get("codec", "copy")
+            if codec == "auto":
+                return ToolResult(success=False, error="Retained cuts require a concrete codec")
+            cmd = ["ffmpeg", "-y", "-i", str(input_path), "-ss", str(start_s)]
+            if end_s is not None:
+                cmd.extend(["-to", str(end_s)])
+        else:
+            codec = inputs.get("codec", "auto")
+            if codec == "auto":
+                codec = "copy" if float(start_s) == 0 else "libx264"
+            # Seek before opening the input and measure the remaining duration
+            # from that point so downstream captions start at clip time zero.
+            cmd = ["ffmpeg", "-y", "-ss", str(start_s), "-i", str(input_path)]
+            if end_s is not None:
+                cmd.extend(["-t", str(max(0, float(end_s) - float(start_s)))])
         if codec == "copy":
             cmd.extend(["-c", "copy"])
+            if "reason" not in inputs:
+                cmd.extend(["-avoid_negative_ts", "make_zero"])
         else:
             cmd.extend(["-c:v", codec, "-c:a", "aac"])
         cmd.append(str(output_path))
@@ -320,10 +343,9 @@ class VideoTrimmer(BaseTool):
 
         # First, cut each segment to a temp file if start/end are specified
         temp_files: list[Path] = []
-        temp_dir = output_path.parent / ".concat_tmp"
-        temp_dir.mkdir(parents=True, exist_ok=True)
-
-        try:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix=".concat-", dir=output_path.parent) as workspace:
+            temp_dir = Path(workspace)
             for i, seg in enumerate(segments):
                 seg_input = Path(seg["input_path"])
                 if not seg_input.exists():
@@ -334,12 +356,17 @@ class VideoTrimmer(BaseTool):
 
                 if seg_start is not None or seg_end is not None:
                     temp_path = temp_dir / f"seg_{i:04d}{seg_input.suffix}"
-                    cmd = ["ffmpeg", "-y", "-i", str(seg_input)]
+                    # Same seek ordering as _cut: -ss belongs before -i so the
+                    # segment's timestamps restart at zero. The concat demuxer
+                    # requires every segment to share codec parameters, so this
+                    # stays a stream copy and the cut still snaps to a keyframe.
+                    cmd = ["ffmpeg", "-y"]
                     if seg_start is not None:
                         cmd.extend(["-ss", str(seg_start)])
+                    cmd.extend(["-i", str(seg_input)])
                     if seg_end is not None:
-                        cmd.extend(["-to", str(seg_end)])
-                    cmd.extend(["-c", "copy", str(temp_path)])
+                        cmd.extend(["-t", str(max(0, float(seg_end) - float(seg_start or 0)))])
+                    cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero", str(temp_path)])
                     self.run_command(cmd)
                     temp_files.append(temp_path)
                 else:
@@ -371,18 +398,6 @@ class VideoTrimmer(BaseTool):
                 },
                 artifacts=[str(output_path)],
             )
-        finally:
-            # Clean up temp segment files (but not the originals)
-            for tf in temp_files:
-                if tf.parent == temp_dir and tf.exists():
-                    tf.unlink()
-            if list_path.exists():
-                list_path.unlink()
-            if temp_dir.exists():
-                try:
-                    temp_dir.rmdir()
-                except OSError:
-                    pass
 
     @staticmethod
     def _build_atempo_chain(factor: float) -> str:

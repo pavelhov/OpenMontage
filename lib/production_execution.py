@@ -55,6 +55,13 @@ STRICT_UNENCODED_NATIVE_KEYS = {'image_urls', 'image_input', 'image_uri', 'last_
 _ACTIVE = contextvars.ContextVar('production_execution', default=None)
 _GROK_COMPATIBILITY = contextvars.ContextVar('production_grok_compatibility', default=None)
 _MCP_REVALIDATING = contextvars.ContextVar('production_mcp_revalidating', default=None)
+# These routes have native job, source or billing controls that the existing
+# strict request/attempt contracts do not yet bind. Standalone use still works.
+_UNQUALIFIED_PROVIDERS = ('minicut', 'pika', 'realtime_audio')
+_UNQUALIFIED_TOOLS = (
+    'elevenlabs_soundtrack', 'heygen_voice_convert',
+    'kling_o3_fal_image', 'kling_o3_fal_video',
+)
 
 
 class ProductionGovernanceError(ValueError):
@@ -134,6 +141,25 @@ def discover_project(inputs):
     return root
 
 
+def permits_asset_cache(inputs):
+    """Strict projects and active attempts always use their original execution."""
+    if _ACTIVE.get() is not None or GOVERNANCE_KEYS.intersection(inputs):
+        return False
+    root = discover_project(inputs)
+    return root is None or _read(root / 'project.json').get('governance', {}).get('mode') != 'strict'
+
+
+def _unqualified_route(tool, inputs):
+    return (
+        tool.provider in _UNQUALIFIED_PROVIDERS
+        or tool.name in _UNQUALIFIED_TOOLS
+        or (tool.provider == 'selector' and (
+            inputs.get('preferred_provider') in _UNQUALIFIED_PROVIDERS
+            or inputs.get('preferred_tool') in _UNQUALIFIED_TOOLS
+        ))
+    )
+
+
 def _artifact_path(root, name):
     canonical, legacy = root / 'artifacts' / name, root / name
     if canonical.exists() and legacy.exists() and _read(canonical) != _read(legacy):
@@ -157,6 +183,8 @@ def _kind(tool, inputs):
     # Rank/inspection does not dispatch media. Caller phase never determines kind.
     if inputs.get('operation') == 'rank' and tool.provider == 'selector':
         return None
+    if _unqualified_route(tool, inputs):
+        return 'unqualified'
     if tool.name == 'hyperframes_compose' and tool.provider == 'hyperframes' and inputs.get('operation') in {'render_existing', 'render'}:
         return 'local_render'
     capability = getattr(tool, 'capability', '')
@@ -907,6 +935,8 @@ def preflight(tool, inputs, *, _local_continuation=None):
         validate_execution_settings(inputs)
     if marker['governance'].get('version') != '1.0':
         _fail('unsupported governance version')
+    if kind == 'unqualified':
+        _fail('this route is not qualified for strict production')
     qualification = marker.get('pipeline_type') == 'provider-qualification'
     if qualification and (kind != 'motion' or not (mcp or _is_openart(tool) or (
             tool.provider == 'selector' and inputs.get('preferred_provider') == 'openart_cli'))):
@@ -1648,6 +1678,8 @@ def _execute_governed(tool, inputs, invoke):
         return invoke(inputs)
     active = _ACTIVE.get()
     if active:
+        if _unqualified_route(tool, inputs):
+            _fail('this route is not qualified for strict production')
         if tool.provider == 'selector' or tool.provider != active['provider'] or active['provider_called']:
             _fail('nested dispatch cannot switch providers, retry, or fall back')
         active['provider_called'] = True

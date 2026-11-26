@@ -40,13 +40,25 @@ class VideoSelector(BaseTool):
 
     # Operations that REQUIRE motion: an image-only tool (image_selector) is not
     # an acceptable last-resort fallback for these, so fallback_tools_for() drops it.
-    MOTION_REQUIRED_OPERATIONS = frozenset({"image_to_video", "reference_to_video", "first_last_frame", "video_edit"})
+    MOTION_REQUIRED_OPERATIONS = frozenset(
+        {"image_to_video", "reference_to_video", "first_last_frame", "video_edit",
+         "video_to_video_edit", "video_to_video_reference"}
+    )
     # Default score gap for the preferred_provider override (see input_schema).
     PREFERRED_PROVIDER_GAP = 0.15
 
     capabilities = [
-        "text_to_video", "image_to_video", "reference_to_video", "first_last_frame", "video_edit", "stock_video",
-        "provider_selection", "search_video", "download_video",
+        "text_to_video",
+        "image_to_video",
+        "reference_to_video",
+        "first_last_frame",
+        "video_edit",
+        "video_to_video_edit",
+        "video_to_video_reference",
+        "stock_video",
+        "provider_selection",
+        "search_video",
+        "download_video",
     ]
     supports = {
         "user_preference_routing": True,
@@ -94,12 +106,29 @@ class VideoSelector(BaseTool):
             "allowed_providers": {"type": "array", "items": {"type": "string"}},
             "operation": {
                 "type": "string",
-                "enum": ["text_to_video", "image_to_video", "reference_to_video", "first_last_frame", "video_edit", "rank"],
+                "enum": [
+                    "text_to_video",
+                    "image_to_video",
+                    "reference_to_video",
+                    "first_last_frame",
+                    "video_edit",
+                    "video_to_video_edit",
+                    "video_to_video_reference",
+                    "rank",
+                ],
                 "default": "text_to_video",
             },
             "target_operation": {
                 "type": "string",
-                "enum": ["text_to_video", "image_to_video", "reference_to_video", "first_last_frame", "video_edit"],
+                "enum": [
+                    "text_to_video",
+                    "image_to_video",
+                    "reference_to_video",
+                    "first_last_frame",
+                    "video_edit",
+                    "video_to_video_edit",
+                    "video_to_video_reference",
+                ],
                 "description": "Operation to score when operation='rank'.",
                 "default": "text_to_video",
             },
@@ -306,6 +335,18 @@ class VideoSelector(BaseTool):
         """
         return [t.name for t in self._automatic_candidates()] + ["image_selector"]
 
+    #: one first-frame image and no operation means image_to_video; without this the
+    #: call scored as text_to_video and an image-only provider was filtered out
+    _FIRST_FRAME_KEYS = ("reference_image_path", "reference_image_url", "image_url")
+
+    @classmethod
+    def _with_operation(cls, inputs: dict[str, object]) -> dict[str, object]:
+        if inputs.get("operation") or inputs.get("generation_mode") or not any(
+            inputs.get(k) for k in cls._FIRST_FRAME_KEYS
+        ):
+            return inputs
+        return {**inputs, "operation": "image_to_video"}
+
     def fallback_tools_for(self, inputs: dict[str, object]) -> list[str]:
         """Input-aware fallback list used during routing.
 
@@ -316,6 +357,7 @@ class VideoSelector(BaseTool):
         caller — with no director skill enforcing the prohibition — still cannot
         fall back to an image tool when motion was requested.
         """
+        inputs = self._with_operation(inputs)
         providers = self._providers()
         if self._exact_explicit_candidate(inputs, providers) is not None:
             return []
@@ -340,6 +382,7 @@ class VideoSelector(BaseTool):
         return ToolStatus.UNAVAILABLE
 
     def estimate_cost(self, inputs: dict[str, object]) -> float:
+        inputs = self._with_operation(inputs)
         candidates = self._filter_candidates(inputs, self._providers())
         if self._requires_final_frame(inputs) and not any(self._tool_selectable(tool, inputs) for tool in candidates):
             raise ValueError(
@@ -356,6 +399,7 @@ class VideoSelector(BaseTool):
         return tool.estimate_cost(inputs) if tool else 0.0
 
     def estimate_runtime(self, inputs: dict[str, object]) -> float:
+        inputs = self._with_operation(inputs)
         candidates = self._filter_candidates(inputs, self._providers())
         if not candidates:
             return 0.0
@@ -368,7 +412,7 @@ class VideoSelector(BaseTool):
     def execute(self, inputs: dict[str, object]) -> ToolResult:
         from lib.scoring import rank_providers
 
-        inputs = dict(inputs)
+        inputs = self._with_operation(dict(inputs))
         model_selection = None
         if "model_selection_intent" in inputs:
             from lib.video_model_selection import plan_video_model_selection
@@ -518,6 +562,7 @@ class VideoSelector(BaseTool):
         else:
             tool, score = self._select_best_tool(inputs, candidates, task_context)
         if tool is None:
+            operation = inputs.get("operation", "text_to_video")
             return ToolResult(
                 success=False,
                 data=(
@@ -530,7 +575,8 @@ class VideoSelector(BaseTool):
                     "Grok CLI pins require local last_image_path on CLI >=1.0.34; HTTPS last_image_url needs "
                     "Grok REST (separately API-billed) with explicit route approval and credentials. "
                     "No fallback was attempted."
-                    if self._requires_final_frame(inputs) else "No video generation provider available."
+                    if self._requires_final_frame(inputs) else
+                    f"No video generation provider available for operation '{operation}'."
                 ),
             )
 
@@ -547,11 +593,10 @@ class VideoSelector(BaseTool):
                 adapted["duration"] = int(duration)
 
         # Auto-resolve reference_image_path to a URL for providers that need it
-        if adapted.get("operation") == "image_to_video" and adapted.get(
+        if tool.name != "kling_o3_fal_video" and adapted.get("operation") == "image_to_video" and adapted.get(
             "reference_image_path"
         ):
             tool_props = getattr(tool, "input_schema", {}).get("properties", {})
-            # If the provider uses image_url (not reference_image_path), upload and convert
             if "image_path" in tool_props:
                 if adapted.get("image_path") and (
                     not isinstance(adapted["image_path"], str)
@@ -882,6 +927,12 @@ class VideoSelector(BaseTool):
                     or "reference_image_urls" in props
                 ):
                     matched_operation = True
+                    filtered.append(tool)
+                continue
+
+            if operation in {"video_to_video_edit", "video_to_video_reference"}:
+                matched_operation = True
+                if supports.get(operation) is True and self._operation_ready(tool, str(operation)):
                     filtered.append(tool)
                 continue
 

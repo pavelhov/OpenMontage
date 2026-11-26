@@ -581,8 +581,8 @@ backup. Retained cut records and public `cut_status` use `complete`, `partial`,
 `incomplete` or `render_failed`; the public saved-artifact state is `cut_saved`,
 with the separate producer story/task outcome described above.
 
-For the Studio entry and identity-owned authority, see Social Studio's
-`docs/video-production-factory.md`. For a concrete identity, follow its `AGENTS.md`,
+For the Studio entry and identity-owned authority, see the video production
+factory guide in the Social Studio workspace. For a concrete identity, follow its `AGENTS.md`,
 `AUTOPILOT.md`, consent, semantic-QC and delivery owners. For any other production
 request, follow Rule Zero in [`AGENT_GUIDE.md`](../AGENT_GUIDE.md) and the selected
 pipeline.

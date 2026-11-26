@@ -83,7 +83,7 @@ it. Keep the episode's global boards, payoff and cast evidence, and retain all
 requirements on its other shots. This allows the cutaway alongside a separate
 referenced Grok shot. It does not authorize OpenArt to replace the same shot's
 cast, dialogue or reference continuity when the Grok route is unavailable.
-See `docs/OPENART_CLI.md#reference-free-and-provider-qualification-paths`.
+See [Reference-free and provider qualification paths](../../../docs/OPENART_CLI.md#reference-free-and-provider-qualification-paths).
 
 Before the sample is generated, tell the user exactly which generation path will be used:
 

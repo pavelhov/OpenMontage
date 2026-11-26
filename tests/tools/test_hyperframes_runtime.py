@@ -100,7 +100,10 @@ def test_offline_without_install_reports_registry_failure(runtime, monkeypatch):
     result = tool._runtime_check()
     assert result["runtime_available"] is False
     assert "offline" in result["npm_resolve_error"]
-    assert calls == [["/runtime/bin/npm", "view", "hyperframes", "version"]]
+    assert calls == [
+        ["/runtime/bin/npx", "--offline", "hyperframes", "--version"],
+        ["/runtime/bin/npm", "view", "hyperframes", "version"],
+    ]
 
 
 def test_npx_fallback_retains_doctor_and_render_command(runtime, monkeypatch, tmp_path):
@@ -114,7 +117,9 @@ def test_npx_fallback_retains_doctor_and_render_command(runtime, monkeypatch, tm
     monkeypatch.setattr(subprocess, "run", run)
     assert tool._runtime_check()["runtime_available"] is True
     tool._run_hf(["render"], cwd=tmp_path, timeout=30, check=False)
-    assert calls[1:] == [
+    assert calls == [
+        ["/runtime/bin/npx", "--offline", "hyperframes", "--version"],
+        ["/runtime/bin/npm", "view", "hyperframes", "version"],
         ["/runtime/bin/npx", "--yes", "hyperframes", "doctor", "--json"],
         ["/runtime/bin/npx", "--yes", "hyperframes", "render"],
     ]

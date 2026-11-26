@@ -197,6 +197,5 @@ Contract evidence: [API index](https://docs.spicyapi.ai/docs/api-reference),
 [billing](https://docs.spicyapi.ai/docs/billing),
 [media](https://docs.spicyapi.ai/docs/media),
 [retention](https://docs.spicyapi.ai/docs/retention),
-[task actions](https://docs.spicyapi.ai/docs/task-actions), and the dated Studio research receipt,
-`docs/receipts/2026-10-22-spicy-expansion-contract.md` in the Studio workspace.
-The official links remain usable in a standalone OpenMontage checkout.
+[task actions](https://docs.spicyapi.ai/docs/task-actions). The October 22, 2026
+research receipt for the Spicy expansion contract lives in the Studio workspace.
