@@ -3042,7 +3042,8 @@ def test_motion_reference_evidence_never_adds_factory_review_gate(neutral_packag
     assert file_bytes(root) == before
 
 
-def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None, public_layout=False, transitive=False):
+def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None,
+                         public_layout=False, transitive=False, generated_identity=False):
     """Legacy incompatible synthetic activation, complete current board evidence."""
     from lib import production_boards as boards
     root, package, bind = neutral_package
@@ -3097,6 +3098,15 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
         if cast_bearing:
             authored['cast'] = shot['cast_ids']
         package['shots'].append(authored)
+    if generated_identity:
+        node_by_id['other']['role'] = 'identity_reference'
+        for asset in template['assets']:
+            if asset['id'] in {'start', 'other', 'end'}:
+                asset['cast_ids'].append('new-cast')
+            if asset['id'] == 'other':
+                asset['role'] = 'identity_reference'
+        for shot in template['shots'][:2]:
+            shot['cast_ids'].append('new-cast')
     request.prepare_package(root, bind(package))
     kwargs = standing_treatment_fixture(root, treatment='frame_conditioned')
     setup = json.loads((root / kwargs['standing_setup']['path']).read_text()); setup.pop('authorization')
@@ -3136,6 +3146,66 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
     return root
 
 
+def test_same_start_bytes_reuse_recorded_upload_after_fresher_review(neutral_package, guided_observations, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as jobs, production_boards as boards
+
+    monkeypatch.setattr(mcp, '_ALLOW_FIXTURE_PRODUCTION', True)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, public_layout=True)
+    pack = boards.load_board_pack(root)
+    source = root / pack['board_bindings']['start']['path']
+    account = mcp.account_summary()
+    project_id = 'fixture-project'
+    authority = pa.derive_standing_upload_authority(root, shot_id='s1', provider='openart_mcp',
+        files=[str(source)], account=account, openart_project_id=project_id)
+    declaration = {'upload_authorization_id': authority['upload_id']}
+    upload = jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration,
+        openart_project_id=project_id)
+    jobs.record_upload_receipt(root, upload_id=upload['upload_id'], result={'projectId': project_id,
+        'results': [{'fileId': 'start-file', 'status': 'SUCCESS', 'visualReference': {
+            'id': 'start-reference', 'type': 'image', 'url': 'https://fixture.invalid/start.png', 'metadata': {}}}]})
+    asset = {'role': 'first_frame', 'source_path': str(source), 'source_sha256': request.file_sha256(source)}
+    original = jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+    assert original['upload_id'] == 'start-reference'
+
+    review = copy.deepcopy(boards._observation(pack, 'start', 'start_frame')['review'])
+    review['review_id'] += '-updated'
+    review['predicates'][0]['evidence'] = 'SYNTHETIC clearer description of the same image.'
+    boards.record_board_review(root, 'start', review, roles=['start_frame'], images=images)
+    before = file_bytes(root)
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id) == original
+    assert jobs.resolve_input_asset(root, asset, account_binding=account, openart_project_id=project_id,
+        _historical=True) == original
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.reuse_uploaded_input_asset(root, {**asset, 'role': 'last_frame'},
+            account_binding=account, openart_project_id=project_id)
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.resolve_input_asset(root, {**asset, 'role': 'reference_image'},
+            account_binding=account, openart_project_id=project_id, _historical=True)
+    assert file_bytes(root) == before
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration, openart_project_id=project_id)
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding={'uid_sha256': '0'*64},
+        openart_project_id=project_id) is None
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id='another-project') is None
+    current_authority = authority['authority']
+    changed_scope = copy.deepcopy(current_authority)
+    changed_source = next(ref for ref in changed_scope['derived_from_standing_run']['source_binding']['references']
+                          if ref['id'] == 'start')
+    changed_source['role'] = 'end_frame'
+    with pytest.raises(pa.StandingSetupRequired, match='authority differs'):
+        pa.validate_standing_mcp_upload(root, changed_scope, files=current_authority['files'],
+            account=account, openart_project_id=project_id, _recorded_start_path=str(source))
+    review['review_id'] += '-failed'
+    review['status'] = 'fail'
+    review['predicates'][0]['status'] = 'fail'
+    boards.record_board_review(root, 'start', review, roles=['start_frame'], images=images)
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+    source.write_bytes(source.read_bytes() + b'SYNTHETIC changed source')
+    with pytest.raises(ValueError, match='source hash differs'):
+        jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+
+
 def test_frame_conditioned_prospective_activation_allows_pending_board_observations(neutral_package):
     from lib import production_boards as boards
     root, package, bind = neutral_package
@@ -3160,9 +3230,11 @@ def test_frame_conditioned_prospective_activation_allows_pending_board_observati
     assert all(a.get('preparation_pending') for a in contract['assets'])
 
 
-def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layout=False, transitive=False):
+def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layout=False,
+                          transitive=False, generated_identity=False):
     from lib import openart_mcp as mcp, openart_mcp_jobs as mcp_jobs
-    root = frame_shapes_fixture(neutral_package, monkeypatch, cast_bearing=True, public_layout=public_layout, transitive=transitive)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, cast_bearing=True, public_layout=public_layout,
+                                transitive=transitive, generated_identity=generated_identity)
     contract = execution.load_shot_contract(root)
     assert [s['duration_seconds'] for s in contract['shots']] == [5]*4
     frame_sources = {}
@@ -3221,6 +3293,11 @@ def prepared_frame_shapes(neutral_package, monkeypatch, provider, *, public_layo
             'members': [{key: a[key] for key in ('sha256', 'role', 'cast_ids')}
                 for a in contract['assets'] if a['role'] == 'identity_reference'
                 and set(a['cast_ids']).intersection(shot['cast_ids'])]}]
+        if generated_identity:
+            # Derive exactly the members actually carried by this generated frame.
+            review.pop('composite_boards')
+            packet = request.source_packet(root, sid, provider=provider, native=native)
+            review = request._bind_preparation_review(inputs, packet, compiled, review)
         write(root, 'artifacts/compiled_request-frame-'+sid+'.json', compiled)
         write(root, 'artifacts/preparation_review-frame-'+sid+'.json', review)
         assert request.validate_preparation(inputs, native, profile)['compiled_sha256'] == request.digest(compiled)
@@ -3249,6 +3326,23 @@ def test_frame_carrier_inherits_only_authenticated_declared_ancestor_sources(neu
     frame = prepared['s2'][3]['source_binding']['frame_input']
     sources = pa._generated_carrier_sources(root, boards.load_board_pack(root), frame)
     assert 'cast' in sources and 'start' in sources and 'second-cast' not in sources
+
+
+@pytest.mark.parametrize('provider', ['grok_cli', 'openart_mcp'])
+def test_same_run_identity_uses_earlier_origin_and_leaves_supplied_cast_independent(
+        neutral_package, monkeypatch, guided_observations, provider):
+    root, prepared = prepared_frame_shapes(neutral_package, monkeypatch, provider,
+                                           transitive=True, generated_identity=True)
+    before = file_bytes(root)
+    for sid in ('s1', 's2', 's3', 's4'):
+        inputs, native, profile, _, _ = prepared[sid]
+        assert len(pa.lock_proof(root, sid, inputs=inputs, native=native, profile=profile)) == 64
+    assert file_bytes(root) == before
+
+
+def test_unrelated_generated_identity_cannot_supply_new_cast_to_earlier_board(neutral_package, monkeypatch):
+    with pytest.raises(pa.AutonomyError, match='implicit locked source/cast other is absent'):
+        prepared_frame_shapes(neutral_package, monkeypatch, 'grok_cli', generated_identity=True)
 
 
 @pytest.mark.parametrize('defect', ['ancestor_bytes', 'original_snapshot', 'undeclared_edge',
@@ -3868,6 +3962,181 @@ def _openart_success_wrapper(payload):
     return {'content': [{'type': 'text', 'text': json.dumps(payload)},
         {'type': 'text', 'text': 'Generation submitted; display instructions are not authority.'}],
         'structuredContent': copy.deepcopy(payload), 'isError': False}
+
+
+def _mcp_original_between_preparations(tmp_path, *, on_original_pending=None):
+    """Real original journals plus a reserved independent board, all synthetic."""
+    from tests.lib.test_openart_mcp_jobs import begun
+    from lib import openart_mcp_jobs as jobs, production_boards as boards
+    root, _, _ = begun(tmp_path)
+    jobs.receive(root, 'one', outcome={'historyId': 'original', 'status': 'PENDING'})
+    if on_original_pending is not None:
+        on_original_pending(root)
+    story = {'path': 'artifacts/script.json', 'sha256': hashlib.sha256(
+        (root / 'artifacts/script.json').read_bytes()).hexdigest()}
+    approval = {**write(root, 'notes/SYNTHETIC-image-approval.json', {'synthetic': True}),
+                'approved_by': 'SYNTHETIC fixture'}
+    spec = {'version': '1.0', 'story': story, 'approval': approval,
+        'reviewer': 'SYNTHETIC fixture', 'references': [], 'shared_roles': [],
+        'image_nodes': [{'slot_id': 'later-start', 'shot_id': 'later', 'role': 'start_frame',
+            'prompt': 'SYNTHETIC independent preparation', 'reference_ids': [], 'image_dependencies': [],
+            'output_path': 'assets/images/later-start.png', 'required_predicates': ['asset_quality']}],
+        'shots': [{'shot_id': 'later', 'roles': [{'asset_id': 'later-start', 'role': 'start_frame'}],
+                   'video_dependencies': []}]}
+    boards.prepare_board_pack(root, spec, images=images)
+    prepared = boards.prepare_image_request(root, 'later-start', images=images)
+    scopes_path = root / 'production_scopes.json'
+    scopes = json.loads(scopes_path.read_text())
+    scopes['scopes'].append({'id': 'SYNTHETIC-later-image', 'status': 'approved',
+        'approved_by': 'SYNTHETIC fixture', 'project_id': root.name,
+        'story_revision': json.loads((root / 'project.json').read_text())['story_revision'],
+        'phase': 'image', 'provider': 'native_imagegen', 'evidence': approval,
+        'image_allowance': 1, 'allowed_image_routes': ['native_imagegen'],
+        'requests': {'later-start': prepared['request_sha256']}, 'attempts_per_shot': {'later-start': 1}})
+    write(root, 'production_scopes.json', scopes)
+    board = boards.reserve_board_image(root, 'later-start', scope_id='SYNTHETIC-later-image',
+        call_id='SYNTHETIC-later-board', images=images)
+    frozen = jobs.frozen_request(root, 'one')
+    assert execution.next_production_action(root)['kind'] == 'begin_native_image'
+    return root, jobs, frozen, board
+
+
+@pytest.mark.parametrize('poll_source', ['scheduler', 'resume'])
+def test_exact_original_poll_between_preparations_returns_pending_to_normal_board(
+        tmp_path, fixture_observations, poll_source):
+    scheduled_polls = []
+    def observe_poll(root):
+        scheduled_polls.append(execution.next_production_action(root))
+    root, jobs, frozen, board = _mcp_original_between_preparations(tmp_path,
+        on_original_pending=observe_poll if poll_source == 'scheduler' else None)
+    before = file_bytes(root)
+    resumed = execution.resume_original_attempt(root, 'one', request_sha256=frozen['authority']['request_sha256'])
+    assert file_bytes(root) == before
+    action = resumed['action']
+    if poll_source == 'scheduler':
+        assert scheduled_polls == [action]
+        action = scheduled_polls[0]
+    assert action['kind'] == 'poll_openart_original'
+    assert action['inputs']['arguments'] == {'historyId': 'original'}
+    assert action != execution.next_production_action(root)
+    returned = execution.complete_action(root, action,
+        outcome={'result': _openart_success_wrapper({'historyId': 'original', 'status': 'RUNNING'})})
+    assert returned['action']['kind'] == 'receive_native_image'
+    assert returned['host_envelope']['call_id'] == board['call_id']
+    assert jobs.attempt_state(root, 'one')['status'] == 'submitted'
+    assert jobs.frozen_request(root, 'one') == frozen
+    assert len(jobs.list_attempts(root)) == images.image_usage(root)['total'] == 1
+    assert len([e for e in jobs._load(root, 'one')['events'] if e['kind'] == 'begin_consumed_before_handoff']) == 1
+    with pytest.raises(ValueError, match='stale, foreign or modified'):
+        execution.complete_action(root, action, outcome={'result': {'historyId': 'original', 'status': 'RUNNING'}})
+
+
+def test_exact_terminal_original_poll_between_preparations_collects_before_next_board(
+        tmp_path, monkeypatch, fixture_observations):
+    from tests.integration.test_openart_first_pass_workflow import real_av_clip
+    from tests.integration.test_openart_mcp_governance import install_fake_download
+    root, jobs, frozen, board = _mcp_original_between_preparations(tmp_path)
+    clip = real_av_clip(tmp_path / 'SYNTHETIC-original.mp4', seconds=1)
+    install_fake_download(monkeypatch, jobs, clip)
+    action = execution.resume_original_attempt(root, 'one',
+        request_sha256=frozen['authority']['request_sha256'])['action']
+    result = {'historyId': 'original', 'status': 'COMPLETED', 'resources': [
+        {'id': 'v', 'mediaType': 'video', 'url': 'https://fixture.invalid/original.mp4'}]}
+    returned = execution.complete_action(root, action, outcome={'result': _openart_success_wrapper(result)})
+    assert returned['action']['kind'] == 'receive_native_image'
+    assert returned['host_envelope']['call_id'] == board['call_id']
+    assert jobs.attempt_state(root, 'one')['status'] == 'collected'
+    assert jobs.frozen_request(root, 'one') == {**frozen, 'status': 'collected'}
+    proof = jobs.provenance_record(root, 'one')
+    assert proof['download_receipt']['resource_id'] == 'v'
+    assert proof['download_receipt']['history_id'] == 'original'
+    assert len(jobs.list_attempts(root)) == images.image_usage(root)['total'] == 1
+    before = file_bytes(root)
+    resumed = execution.resume_original_attempt(root, 'one', request_sha256=frozen['authority']['request_sha256'])
+    assert resumed['status'] == 'collected' and 'action' not in resumed
+    assert file_bytes(root) == before
+
+
+def test_between_preparation_poll_rejects_unbegun_foreign_changed_and_generation_actions(
+        tmp_path, monkeypatch, fixture_observations):
+    root, jobs, frozen, _ = _mcp_original_between_preparations(tmp_path)
+    digest = frozen['authority']['request_sha256']
+    with pytest.raises(ValueError, match='original_request_mismatch'):
+        execution.resume_original_attempt(root, 'one', request_sha256='f' * 64)
+    with pytest.raises(ValueError, match='request/attempt binding differs'):
+        execution.resume_original_attempt(root, 'one', request_sha256=None)
+    action = execution.resume_original_attempt(root, 'one', request_sha256=digest)['action']
+    before = file_bytes(root)
+    for changed in ('history', 'request', 'frozen', 'generation'):
+        bad = copy.deepcopy(action)
+        if changed == 'history': bad['inputs']['arguments']['historyId'] = 'foreign-original'
+        elif changed == 'request': bad['binding']['request_sha256'] = 'f' * 64
+        elif changed == 'frozen': bad['binding']['frozen_sha256'] = 'f' * 64
+        else: bad['kind'] = 'prepare_motion'
+        bad['action_id'] = execution._digest({k: v for k, v in bad.items() if k != 'action_id'})
+        with pytest.raises(ValueError, match='stale, foreign or modified'):
+            execution.complete_action(root, bad, outcome={'result': {'historyId': 'original', 'status': 'RUNNING'}})
+        assert file_bytes(root) == before
+    for result in ({'historyId': 'foreign', 'status': 'RUNNING'},
+                   {'historyId': 'original', 'status': 'RUNNING', 'prompt': 'SYNTHETIC foreign native prompt'}):
+        with pytest.raises(ValueError):
+            execution.complete_action(root, action, outcome={'result': result})
+        assert file_bytes(root) == before
+    # A separate intact prepared original has no poll capability at all.
+    from tests.integration.test_openart_mcp_governance import prepare_project
+    other_inputs, _ = prepare_project(tmp_path / 'unbegun')
+    other = Path(other_inputs['project_dir'])
+    jobs.prepare(other, attempt_id='unbegun', generation_inputs=other_inputs,
+        authority_fn=execution.prepare_openart_mcp_handoff)
+    request_sha = jobs.frozen_request(other, 'unbegun')['authority']['request_sha256']
+    unbegun = execution.resume_original_attempt(other, 'unbegun', request_sha256=request_sha)
+    assert unbegun['next_action']['action'] == 'begin_original' and 'action' not in unbegun
+
+
+def test_between_preparation_original_poll_interrupted_before_save_retries_same_original(
+        tmp_path, monkeypatch, fixture_observations):
+    root, jobs, frozen, _ = _mcp_original_between_preparations(tmp_path)
+    action = execution.resume_original_attempt(root, 'one',
+        request_sha256=frozen['authority']['request_sha256'])['action']
+    outcome = {'result': _openart_success_wrapper({'historyId': 'original', 'status': 'RUNNING'})}
+    before = file_bytes(root)
+    save = jobs._save
+    monkeypatch.setattr(jobs, '_save', lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt): execution.complete_action(root, action, outcome=outcome)
+    monkeypatch.setattr(jobs, '_save', save)
+    assert file_bytes(root) == before
+    assert execution.resume_original_attempt(root, 'one',
+        request_sha256=frozen['authority']['request_sha256'])['action'] == action
+    returned = execution.complete_action(root, action, outcome=outcome)
+    assert returned['action']['kind'] == 'receive_native_image'
+    assert len(jobs.list_attempts(root)) == 1
+    assert len([e for e in jobs._load(root, 'one')['events'] if e['kind'] == 'begin_consumed_before_handoff']) == 1
+
+
+def test_between_preparation_terminal_poll_interrupted_collection_resumes_without_repoll(
+        tmp_path, monkeypatch, fixture_observations):
+    from tests.integration.test_openart_first_pass_workflow import real_av_clip
+    from tests.integration.test_openart_mcp_governance import install_fake_download
+    root, jobs, frozen, _ = _mcp_original_between_preparations(tmp_path)
+    clip = real_av_clip(tmp_path / 'SYNTHETIC-resumed-original.mp4', seconds=1)
+    install_fake_download(monkeypatch, jobs, clip)
+    action = execution.resume_original_attempt(root, 'one',
+        request_sha256=frozen['authority']['request_sha256'])['action']
+    original_download = jobs.download_original
+    monkeypatch.setattr(jobs, 'download_original', lambda *args: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        execution.complete_action(root, action, outcome={'result': _openart_success_wrapper({
+            'historyId': 'original', 'status': 'COMPLETED', 'resources': [
+                {'id': 'v', 'mediaType': 'video', 'url': 'https://fixture.invalid/original.mp4'}]})})
+    resumed = execution.resume_original_attempt(root, 'one', request_sha256=frozen['authority']['request_sha256'])
+    assert resumed['next_action']['action'] == 'download_original' and 'action' not in resumed
+    monkeypatch.setattr(jobs, 'download_original', original_download)
+    returned = execution.advance(root)
+    assert returned['action']['kind'] == 'receive_native_image'
+    assert jobs.attempt_state(root, 'one')['status'] == 'collected'
+    assert len(jobs._load(root, 'one')['status_observations']) == 1
+    assert len(jobs.list_attempts(root)) == 1
+    assert len([e for e in jobs._load(root, 'one')['events'] if e['kind'] == 'begin_consumed_before_handoff']) == 1
 
 
 @pytest.mark.parametrize('evidence', [None, [], 'SYNTHETIC-unbound-history'])

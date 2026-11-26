@@ -3228,7 +3228,14 @@ def resume_original_attempt(project_dir, attempt_id, *, request_sha256, dry_run=
             'provider': provider, 'counted_original': True, 'provider_calls': 0, 'reservations': 0,
             'reason': 'Strict original collection is not qualified for this provider; retain original and do not resubmit.'}
     from lib import openart_mcp_jobs as jobs
-    return jobs.resume_original(root, attempt_id, request_sha256=request_sha256)
+    resumed = jobs.resume_original(root, attempt_id, request_sha256=request_sha256)
+    if resumed['request_sha256'] != request_sha256:
+        _fail('original resume request/attempt binding differs')
+    # A producer may inspect one already submitted original between independent
+    # preparation actions. Only its exact native poll is offered here: begin and
+    # generation remain exclusively selected/admitted by the normal factory.
+    collection_action = _recoverable_poll_action(root, attempt_id, state=resumed)
+    return {**resumed, **({'action': collection_action} if collection_action else {})}
 
 
 ACTION_KINDS = frozenset({'restore_derived_views', 'prepare_board_image', 'begin_native_image',
@@ -3252,6 +3259,20 @@ def _recoverable_original_action(root, aid):
         return None
     return _reply_unavailable_action(root, aid, {'attempt_id': aid, 'request_sha256': state['request_sha256'],
                                                  'state_sha256': _digest(state)}, operation)
+
+
+def _recoverable_poll_action(root, aid, *, state=None):
+    """One current exact-original poll; never a new submission or a polling loop."""
+    from lib import openart_mcp_jobs as jobs
+    state = jobs.resume_original(root, aid) if state is None else state
+    operation = state['next_action']
+    if operation['action'] != 'poll_original':
+        return None
+    retained = jobs._load(root, aid)
+    return _production_action(root, 'poll_openart_original', subject=aid,
+        binding={'attempt_id': aid, 'request_sha256': state['request_sha256'],
+                 'state_sha256': _digest(retained), 'frozen_sha256': retained['frozen_sha256']},
+        inputs=operation, host=True)
 
 
 def _native_original_action(root, call):
@@ -3490,13 +3511,15 @@ def _next_production_action(project_dir):
             from lib import openart_mcp_jobs as jobs
             state = jobs.resume_original(root, aid)
             operation = state['next_action']
+            if operation['action'] == 'poll_original':
+                remember_motion(_recoverable_poll_action(root, aid, state=state))
+                continue
             kind = {'begin_original': 'begin_openart_original', 'receive_original': 'receive_openart_original',
-                'poll_original': 'poll_openart_original', 'download_original': 'download_openart_original'}.get(operation['action'])
+                'download_original': 'download_openart_original'}.get(operation['action'])
             binding = {'attempt_id': aid, 'request_sha256': state['request_sha256'],
                        'state_sha256': _digest(state)}
             if kind:
-                candidate = action(kind, aid, binding, inputs=operation,
-                    host=kind in {'poll_openart_original'})
+                candidate = action(kind, aid, binding, inputs=operation)
                 if kind == 'begin_openart_original' and ready_original_action is None:
                     ready_original_action = candidate
                 remember_motion(candidate)
@@ -3872,10 +3895,11 @@ def draft_motion_preparation(project_dir, action, *, output_path=None, compiled_
         files = list(dict.fromkeys(str(_inside(frame['path'], root)) for frame in frames))
         reused = []
         normalized = _openart_controls(inputs)
-        for field, selector in (('image_path', 'image_upload_id'), ('last_image_path', 'end_image_upload_id')):
+        for field, selector, role in (('image_path', 'image_upload_id', 'first_frame'),
+                                      ('last_image_path', 'end_image_upload_id', 'last_frame')):
             if field not in normalized:
                 continue
-            asset = {'source_path': normalized[field]}
+            asset = {'source_path': normalized[field], 'role': role}
             if selector in inputs:
                 asset['upload_id'] = inputs[selector]
             bound = jobs.reuse_uploaded_input_asset(root, asset,
@@ -3945,11 +3969,14 @@ def complete_action(project_dir, action, *, outcome):
             images.record_native_image_handoff_lost(root, action['subject'], evidence=outcome['completion_handoff_lost'])
             current = next_production_action(root)
             return {'status': _action_status(current), 'action': current, 'provider_calls': 0, 'replayed': True}
-    # An exact begun original's receive stays accepted while independent work
-    # changes the selector's preferred action. Its host envelope is never emitted again.
+    # Exact original receives/polls stay accepted while independent preparation
+    # changes the preferred action. A poll re-proves the current frozen job,
+    # native arguments and history; it grants no generation or begin capability.
     if not valid or (action != next_production_action(root) and not (
             action['kind'] == 'receive_openart_original'
             and action == _recoverable_original_action(root, action['subject']) or
+            action['kind'] == 'poll_openart_original'
+            and action == _recoverable_poll_action(root, action['subject']) or
             action['kind'] == 'receive_native_image'
             and action == _recoverable_native_original_action(root, action['subject']))):
         _fail('production action is stale, foreign or modified')

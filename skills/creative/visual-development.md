@@ -210,15 +210,15 @@ image authority, depicting the same individual. Keep each scene's prop inventory
 and ownership explicit and local. Inherit only named attributes from earlier
 images; do not copy a global prop list or the old location's palette into a new
 setting. Each image prompt and its `preserve` clauses describe only the current
-state: what exists, its count, who holds it and any important absences. Put later
-forms, ownership changes and completed results only in the action/shot where they
-occur. A setting or scale reference must explicitly exclude prior props no longer
-present; name empty hands when earlier ownership has ended. Do not carry a global
-sequence of prop forms into every board or invariant. Use an isolated prop
-reference when a persistent design or its construction needs one, rather than
-relying on a colour description, while retaining the common clean cast
-anchors for appearance. Do not daisy-chain changing appearances or override that
-anchor with a new scene interpretation.
+state: concise count/owner and distinctive color/material, with only important
+absences. Put changes only in their action. Exclude a stale reference prop when
+needed, rather than copying the past/future inventory or long preserve walls.
+Remove nonessential competing props/handling before adding constraints. Use an isolated prop
+reference when a persistent design or its construction needs one. Bind boards for
+a recurring story-critical prop to the same clean design, matching its silhouette,
+material and visible attachments in any reverse or detail view. Retain the
+common clean cast anchors for appearance. Do not daisy-chain changing appearances
+or override that anchor with a new scene interpretation.
 
 Use the existing inventory, shot roles and prompt pack; this guidance adds no
 artifact, mandatory payoff field, generation allowance or approval boundary.
@@ -242,7 +242,10 @@ identifiers. Keep a necessary
 bystander outside the active footprint, with visible floor/support separation.
 The relevant hands/contacts read. Stage decisive grips, snags, choices and losses
 before completion so the motion can show their cause; match expressions to the
-character's current knowledge and emotional progression. For a vertical 9:16
+character's current knowledge and emotional progression. If a reveal or reversal
+requires a new actor position and camera setup, stage the resulting picture as
+its own start. Connect the two readable states with a cut where the intervening
+movement adds no story information. For a vertical 9:16
 brief, explicitly say **vertical 9:16** in every starting-image prompt. Choose the
 shot scale the action needs and keep that shot's essential bodies, props and
 contacts inside the frame; a deliberate close or medium shot may crop what does
@@ -275,20 +278,27 @@ blanket single-shot rule or fixed count of starts or cuts.
 
 For fast physical action, use concise action windows: one dominant physical event,
 its visible consequence, then a brief purposeful decision or visible realization.
+For a critical action, name the single observable state change in the clip's
+action text and give it a readable before and after.
 Place short dialogue during one simple reaction as the event lands, without
 competing gestures or an idle late speaking window. Timed windows express intent,
-not frame locks; keep the joke visually readable if speech timing drifts. In
-canonical shot fields,
+not frame locks; keep the joke visually readable if speech timing drifts. Time
+competing device effects before or after critical lines in the sound direction.
+When speaker attribution is fragile, frame only the current speaker's mouth.
+Cut to the next speaker for a reply, or carry the reply offscreen over a story
+detail or a reaction framed clear of other mouths.
+In canonical shot fields,
 keep exact spoken words in dialogue, nonverbal sounds in sound direction and
 motion in action; do not repeat the line in each. Preserve required source
 coverage and every intended utterance, then use the compiler's prompt unchanged.
-Let the actual frame carry detailed appearance, while concise hard-to-infer identity,
-silhouette and material traits stay in existing invariants (`shots[].preserve` for
-shootable packages), which reach the motion prompt. Match these to the selected
-anchor and actual frame; names plus “consistent appearance” do not specify them.
-Carry those traits across necessary internal cuts without copying a full portrait
-description into each action. Avoid needless angle reversals, close-ups and headwear
-handling while preserving brisk action and story-relevant cuts.
+Let the actual frame carry detailed appearance. Keep concise, hard-to-infer
+identity, silhouette, body mechanics and prop construction or ownership locks in
+existing invariants (`shots[].preserve` for shootable packages). Match them to the
+selected anchor and frame. These clauses reach the motion prompt, so author them
+per shot. Omit unused cast and props from the shot cast, board and invariants.
+Retain required voice-only cast bindings and mark their dialogue offscreen.
+Carry consequential traits across necessary internal cuts. Avoid needless angle
+reversals, close-ups and headwear handling while preserving story-relevant cuts.
 Describe the relevant body/material mechanic and choose compatible poses: a
 single rigid face-and-torso form rotates as one piece, with limbs moving at its
 existing joints; it cannot stay horizontal while independently raising its face.
@@ -300,6 +310,14 @@ followed by visible release/separation and rest. For a flexible prop contacting 
 face, a short clear path and brief contact may preserve the joke without demanding
 wrapping or face-conforming deformation. These are staging options, not prop or
 genre bans. Keep dependent movements few and contacts reachable.
+For an important ownership change, stage the hand already near the correct
+object, then show transfer and readable new ownership as the dominant action;
+keep other props still and cut between distinct exchanges. Stage an essential
+payoff close to contact and request contact → consequence alone. Put approach
+errands, other grabs, dialogue and victorious eating in adjacent coverage.
+Choose short shots for those causal boundaries within retained caps and native
+roles, not a fixed image/group count. Simplify overload without erasing kinetic
+comedy or changing the cast's construction; no allowance or gate is added.
 For a short single-event test, simplify the mechanism while preserving its
 observable consequence or consequential response. A natural expression or return
 action can carry that meaning; inferred intention alone cannot replace it.
@@ -395,7 +413,13 @@ camera position and lens impression, lighting/weather/time, background
 landmarks, palette/grade, and sound/rhythm. Include `previous_scene_id`,
 `next_scene_id`, `match_strategy`, and `boundary_risk`.
 
-For actual continuation, compare the next entry state with the prior exit state.
+During preparation, compare the immediately preceding clip's planned exit state
+with the next clip's planned entry state. In the existing edit, compare the
+actual last retained frame of the preceding clip with the first retained frame
+of the next clip. Match consequential states for actual continuation.
+For a hard-to-stage physical transition, cut from a readable initiation to a
+clear completed state when the intervening motion adds no story information.
+Match position and direction so the viewer can follow what changed.
 For a fresh vignette, explicitly declare the reset rather than carrying unrelated
 pose, possession or contact forward. State any editorial bridge (cutaway, match
 cut, dissolve, reset or visible transition); do not disguise an uncontrolled

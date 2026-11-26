@@ -53,7 +53,8 @@ def _delivery_serialized(function):
 
     @functools.wraps(function)
     def wrapper(project_dir, *args, **kwargs):
-        with delivery_lock(project_dir):
+        from lib.production_trim_validation import _delivery_media_facts
+        with delivery_lock(project_dir), _delivery_media_facts():
             return function(project_dir, *args, **kwargs)
     return wrapper
 
@@ -235,6 +236,12 @@ _SAFE_ID = r'[A-Za-z0-9][A-Za-z0-9_-]*'
 
 def _probe(path):
     """Current-byte technical evidence for a playable media file."""
+    from lib.production_trim_validation import _status_media_fact
+    return _status_media_fact('draft_probe', [str(path), id(_probe_fresh)], [path],
+                              lambda: _probe_fresh(path))
+
+
+def _probe_fresh(path):
     process = subprocess.run(
         ['ffprobe', '-v', 'error', '-show_entries',
          'format=duration:stream=codec_type,codec_name,width,height', '-of', 'json', str(path)],
@@ -800,6 +807,81 @@ def _title_cards_intact(root, record):
                for card in record.get('title_cards', []))
 
 
+def _with_opening_excerpt(root, clips, excerpt):
+    if excerpt is None:
+        return clips
+    required = {'shot_id', 'end_seconds'}
+    if (not isinstance(excerpt, dict) or not required <= excerpt.keys()
+            or excerpt.keys() - required - {'reveal_start_seconds'}):
+        raise ValueError('opening excerpt requires shot_id and end_seconds')
+    end = excerpt['end_seconds']
+    source = next((clip for clip in clips if clip['shot_id'] == excerpt['shot_id']), None)
+    if (source is None or type(end) not in (int, float)
+            or not 0 < end < source['duration_seconds']
+            or not 0 < round(end, 3) < round(source['duration_seconds'], 3)):
+        raise ValueError('opening excerpt must be a shorter prefix of a playable project shot')
+    end = round(end, 3)
+    prefix = {**source, 'duration_seconds': end, 'source_end_seconds': end}
+    if 'reveal_start_seconds' not in excerpt:
+        return [prefix, *clips]
+    start, duration = excerpt['reveal_start_seconds'], source['duration_seconds']
+    if (type(start) not in (int, float) or not 0 < start < duration
+            or not end <= round(start, 3) < round(duration, 3)):
+        raise ValueError('reveal_start_seconds must be at or after the excerpt end and inside the same shot')
+    start = round(start, 3)
+    from lib.production_trim_validation import trimmed_outgoing_timestamp
+    if start > trimmed_outgoing_timestamp(root / source['output']['path']):
+        raise ValueError('reveal_start_seconds must retain visible footage')
+    reveal = {**source, 'duration_seconds': duration - start,
+              'source_start_seconds': start, 'source_end_seconds': duration}
+    return [prefix, *(reveal if clip is source else clip for clip in clips)]
+
+
+def _with_cutaway(root, clips, cutaway):
+    if cutaway is None:
+        return clips
+    if not isinstance(cutaway, dict) or set(cutaway) != {'shot_id', 'insert_shot_id', 'at_seconds'}:
+        raise ValueError('cutaway requires shot_id, insert_shot_id and at_seconds')
+    source = next((clip for clip in clips if clip['shot_id'] == cutaway['shot_id']), None)
+    insert = next((clip for clip in clips if clip['shot_id'] == cutaway['insert_shot_id']), None)
+    at = cutaway['at_seconds']
+    if (source is None or insert is None or source is insert or type(at) not in (float, int)
+            or not 0 < at < source['duration_seconds']
+            or not 0 < round(at, 3) < round(source['duration_seconds'], 3)):
+        raise ValueError('cutaway needs two playable shots and a split inside the source')
+    at = round(at, 3)
+    from lib.production_trim_validation import trimmed_outgoing_timestamp
+    if at < 1 / 30 or at > trimmed_outgoing_timestamp(root / source['output']['path']):
+        raise ValueError('cutaway split must retain visible footage on both sides')
+    before = {**source, 'duration_seconds': at, 'source_start_seconds': 0, 'source_end_seconds': at}
+    after = {**source, 'duration_seconds': source['duration_seconds'] - at, 'source_start_seconds': at}
+    result = []
+    for clip in clips:
+        if clip is source:
+            result.extend((before, insert, after))
+        elif clip is not insert:
+            result.append(clip)
+    return result
+
+
+def _editable_clips(root, clips, opening_excerpt, cutaway):
+    if (isinstance(opening_excerpt, dict) and isinstance(cutaway, dict)
+            and opening_excerpt.get('shot_id') in (cutaway.get('shot_id'), cutaway.get('insert_shot_id'))):
+        raise ValueError('opening excerpt and cutaway must use separate shots')
+    return _with_opening_excerpt(root, _with_cutaway(root, clips, cutaway), opening_excerpt)
+
+
+def _extra_placement(clip):
+    # One-sided bounds identify the cold open and the post-cutaway tail.
+    if 'source_end_seconds' in clip:
+        return 'source_start_seconds' not in clip
+    return clip.get('source_start_seconds', 0) > 0
+
+
+def _source_span(clip):
+    return {key: clip[key] for key in ('source_start_seconds', 'source_end_seconds') if key in clip}
+
+
 def _compose_bindings(root, clips, export_profile, title_cards=()):
     """Exact inputs a compose intent binds: current clip bytes and profile.
 
@@ -809,6 +891,7 @@ def _compose_bindings(root, clips, export_profile, title_cards=()):
     operation digests are unchanged.
     """
     bindings = {'clips': [{'shot_id': row['shot_id'], 'attempt_id': row['attempt_id'], 'output': row['output'],
+                           **_source_span(row),
                            **({'source_project': row['source_project']} if 'source_project' in row else {})}
                           for row in clips],
                 'export_profile': export_profile, 'audio': None}
@@ -829,12 +912,12 @@ def _clip_media_bindings(clips, *, placed=False, title_cards=()):
     before = {card['before_shot_id']: card['master_end'] - card['master_start'] for card in title_cards}
     cursor, bindings = 0.0, []
     for clip in clips:
-        if not placed:
+        if not placed and not _extra_placement(clip):
             cursor = round(cursor + before.get(clip['shot_id'], 0), 3)
         start = clip['master_start'] if placed else cursor
         end = clip['master_end'] if placed else round(cursor + clip['duration_seconds'], 3)
         bindings.append({key: clip[key] for key in ('shot_id', 'attempt_id', 'output', 'source_project')
-                         if key in clip} | {'master_start': round(start, 3), 'master_end': end})
+                         if key in clip} | _source_span(clip) | {'master_start': round(start, 3), 'master_end': end})
         cursor = end
     return bindings
 
@@ -853,10 +936,45 @@ def _find_intent(root, operation_id):
     return found
 
 
+def _render_binding(profile, compose):
+    """Exact current registered renderer inputs; unknown/custom renderers decline reuse."""
+    if compose is not None:
+        return None
+    import hashlib
+    import marshal
+    import shutil
+    from dataclasses import asdict
+    from lib import media_profiles, production_execution as execution
+    from tools.video import video_compose
+    program = shutil.which('ffmpeg')
+    if program is None:
+        return None
+    try:
+        methods = {}
+        for name in dir(video_compose.VideoCompose):
+            method = getattr(video_compose.VideoCompose, name)
+            code = getattr(method, '__code__', None)
+            if code is not None:
+                methods[name] = hashlib.sha256(marshal.dumps(code)).hexdigest()
+        return execution._digest({
+            'profile': asdict(profile) if profile is not None else None,
+            'implementation': {str(path): file_sha256(path) for path in
+                (Path(__file__), Path(video_compose.__file__), Path(media_profiles.__file__), Path(program))},
+            'methods': methods,
+            'helpers': {name: hashlib.sha256(marshal.dumps(helper.__code__)).hexdigest()
+                        for name, helper in (('probe', _probe), ('probe_fresh', _probe_fresh),
+                                             ('title_card', _render_title_card), ('run', subprocess.run))},
+            'environment': {name: os.environ.get(name) for name in
+                ('PATH', 'LD_LIBRARY_PATH', 'DYLD_LIBRARY_PATH', 'DYLD_FALLBACK_LIBRARY_PATH')},
+        })
+    except (OSError, TypeError, ValueError, AttributeError):
+        return None
+
+
 @_write
 @_delivery_serialized
 def compose_first_cut(project_dir, *, compose=None, export_profile=None, operation_id=None,
-                      title_cards=None, source_clips=None):
+                      title_cards=None, source_clips=None, reuse_matching_export=False, opening_excerpt=None, cutaway=None):
     """Render a versioned preview from current candidates and record it immutably.
 
     ``export_profile`` (explicit media profile name) is validated before any
@@ -868,16 +986,25 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     the original beside its replacement; probe uncertainty preserves it for retry.
     Changed clip/profile bindings reject the stale intent.
 
+    ``reuse_matching_export`` may copy an intact, technically rechecked earlier
+    export with these exact current clip/profile/card bindings into a new cut.
+    Current provenance and findings are still resolved; old records stay frozen.
+
     ``title_cards`` inserts short silent edit-only cards before named shots
     (None keeps the latest cut's cards, [] removes them). ``source_clips``
     registers exact external completion clips for shots this project cannot
-    place; registrations persist for later calls."""
+    place; registrations persist for later calls. An optional ``opening_excerpt``
+    places a prefix of one current clip before the normal sequence, with an
+    optional ``reveal_start_seconds`` for the later placement. ``cutaway`` places
+    a second clip inside a continuous source performance."""
     from lib import production_execution as execution
     from lib.shot_contract import contract_digest
     from lib.events import emit_event
     from lib.media_profiles import get_profile
     root = Path(project_dir).resolve()
     profile = get_profile(export_profile) if export_profile is not None else None
+    if type(reuse_matching_export) is not bool:
+        raise ValueError('reuse_matching_export must be boolean')
     if operation_id is not None and (not isinstance(operation_id, str) or not operation_id.strip()):
         raise ValueError('compose operation_id must be a nonempty string')
     marker = execution._read(root / 'project.json')
@@ -886,13 +1013,34 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         _register_source_clips(root, source_clips)
     cards = _resolve_title_cards(root, title_cards)
     rows = first_cut_candidates(root)
-    clips = [row for row in rows if row['status'] == 'candidate']
+    clips = _editable_clips(root, [row for row in rows if row['status'] == 'candidate'], opening_excerpt, cutaway)
     missing = [row for row in rows if row['status'] == 'missing']
     placed_shots = {row['shot_id'] for row in clips}
     if any(card['before_shot_id'] not in placed_shots for card in cards):
         raise ValueError('title card must precede a shot placed in this cut')
     bindings = _compose_bindings(root, clips, export_profile, cards) if operation_id is not None else None
     bindings_sha256 = execution._digest(bindings) if operation_id is not None else None
+    render_binding = _render_binding(profile, compose)
+    reusable = None
+    # Title-card pixels depend on implicit font configuration, which is not a
+    # retained render input. Keep their existing normal rendering path.
+    if reuse_matching_export and render_binding is not None and not cards:
+        current_contract = contract_digest(contract)
+        for old_path, old in sorted(_cut_records(root), key=lambda item: item[1]['sequence'], reverse=True):
+            if (file_sha256(old_path) == old_path.stem
+                    and old.get('project_id') == marker['project_id']
+                    and old.get('story_revision') == marker['story_revision']
+                    and old.get('contract_sha256') == current_contract
+                    and old.get('export_profile') == export_profile
+                    and old.get('audio') == 'native_source'
+                    and old.get('render_binding_sha256') == render_binding
+                    and old.get('export') and old.get('status') in {'complete', 'partial'}
+                    and _export_intact(root, old) and _title_cards_intact(root, old)
+                    and _clip_media_bindings(old['clips'], placed=True)
+                    == _clip_media_bindings(clips, title_cards=old.get('title_cards', []))
+                    and [{key: card[key] for key in _TITLE_CARD_KEYS} for card in old.get('title_cards', [])] == cards):
+                reusable = old
+                break
     recorded = set()
     latest_sequence = max([record['sequence'] for _, record in _cut_records(root)], default=0)
     if operation_id is not None:
@@ -908,6 +1056,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
                 raise ValueError('compose operation was recorded with different clips, profile or audio')
             recorded.add(record['sequence'])
             if (record['sequence'] == latest_sequence and record['status'] != 'render_failed'
+                    and (not reuse_matching_export or (render_binding is not None
+                         and record.get('render_binding_sha256') == render_binding))
                     and _export_intact(root, record)
                     and _title_cards_intact(root, record)
                     and _clip_media_bindings(record['clips'], placed=True)
@@ -917,7 +1067,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     if intent is not None:
         if {key: intent.get(key) for key in bindings} != bindings:
             raise ValueError('compose intent bindings differ from current clips, profile or audio')
-        if intent['sequence'] in recorded:
+        if (intent['sequence'] in recorded or (reuse_matching_export
+                and intent.get('render_binding_sha256') != render_binding)):
             intent = None
     if intent is not None:
         sequence, directory = intent['sequence'], intent_path.parent
@@ -938,7 +1089,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     cursor, placed, placed_cards = 0.0, [], []
     by_shot = {card['before_shot_id']: card for card in cards}
     for row in clips:
-        card = by_shot.get(row['shot_id'])
+        card = by_shot.get(row['shot_id']) if not _extra_placement(row) else None
         if card is not None:
             card_path = directory / f"title-{row['shot_id']}.mp4"
             if not card_path.is_file():
@@ -952,6 +1103,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         placed.append({'shot_id': row['shot_id'], 'attempt_id': row['attempt_id'], 'output': row['output'],
                        'master_start': round(start, 3), 'master_end': cursor,
                        'review': row['review'], 'findings': row['findings'],
+                       **_source_span(row),
                        **({'source_project': row['source_project']} if 'source_project' in row else {})})
     segments = sorted([*placed, *placed_cards], key=lambda item: item['master_start'])
     segment_count = len(segments)
@@ -959,6 +1111,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     if operation_id is not None and intent is None:
         intent = {'version': '1.0', 'kind': 'first_cut_compose_intent', 'operation_id': operation_id,
                   'sequence': sequence, 'output': _rel(root, output), **bindings}
+        if render_binding is not None:
+            intent['render_binding_sha256'] = render_binding
         temporary = directory / (_INTENT + '.tmp')
         temporary.write_text(json.dumps(intent, indent=2))
         temporary.replace(directory / _INTENT)
@@ -967,7 +1121,19 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
                    'cut_sequence': sequence, 'output_path': _rel(root, output)}
     if placed:
         resumed = None
-        if operation_id is not None and output.is_file():
+        if reusable is not None and not output.exists():
+            import shutil
+            source = root / reusable['export']['path']
+            temporary = output.with_suffix('.reuse.tmp')
+            shutil.copyfile(source, temporary)
+            if file_sha256(temporary) != reusable['export']['sha256']:
+                raise ValueError('matching export changed while copying; original preserved')
+            temporary.replace(output)
+            emit_event(root, {'event': 'first-cut-export-reused', **observation,
+                              'source_export': reusable['export']})
+        if (operation_id is not None or reusable is not None) and output.is_file():
+            if reusable is None and intent is not None and intent.get('render_binding_sha256') != render_binding:
+                render_binding = None  # A legacy resume cannot attest today's renderer.
             technical, problem = _verify_render(output, profile, cursor, segment_count)
             if problem is None:
                 resumed = technical
@@ -989,9 +1155,13 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
             if profile is None:
                 metadata['compose_target'] = {'width': first['width'], 'height': first['height'], 'fit': 'pad'}
             edit = {'version': '1.0', 'render_runtime': 'ffmpeg',
-                    'cuts': [{'id': item.get('shot_id') or 'title-' + item['before_shot_id'],
-                              'source': str(root / item['output']['path']), 'in_seconds': 0,
-                              'out_seconds': item['master_end'] - item['master_start']} for item in segments],
+                    'cuts': [{'id': (f'placement-{index + 1}' if _extra_placement(item)
+                                     else item.get('shot_id') or 'title-' + item['before_shot_id']),
+                              'source': str(root / item['output']['path']),
+                              'in_seconds': item.get('source_start_seconds', 0),
+                              'out_seconds': item.get('source_end_seconds', item.get('source_start_seconds', 0)
+                                                      + item['master_end'] - item['master_start'])}
+                             for index, item in enumerate(segments)],
                     'metadata': metadata}
             inputs = {'operation': 'compose', 'edit_decisions': edit, 'output_path': str(output)}
             if profile is not None:
@@ -1037,8 +1207,16 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
               'render_error': error, 'render_log': log}
     if placed_cards:
         record['title_cards'] = placed_cards
+    if opening_excerpt is not None:
+        record['opening_excerpt'] = {'shot_id': clips[0]['shot_id'], 'end_seconds': clips[0]['source_end_seconds']}
+        if 'reveal_start_seconds' in opening_excerpt:
+            record['opening_excerpt']['reveal_start_seconds'] = round(opening_excerpt['reveal_start_seconds'], 3)
+    if cutaway is not None:
+        record['cutaway'] = {**cutaway, 'at_seconds': round(cutaway['at_seconds'], 3)}
     if export_profile is not None:
         record['export_profile'] = export_profile
+    if render_binding is not None:
+        record['render_binding_sha256'] = render_binding
     if operation_id is not None:
         record['operation_id'] = operation_id
         record['compose_bindings_sha256'] = bindings_sha256
@@ -1057,7 +1235,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
 @_write
 @_delivery_serialized
 def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, compose=None,
-                       title_cards=None, source_clips=None):
+                       title_cards=None, source_clips=None, reuse_matching_export=False, opening_excerpt=None, cutaway=None):
     """Engine-only saved draft cut from current candidates; no Studio, Drive or account.
 
     Idempotent per ``operation_id`` (default derives from current clip and
@@ -1072,10 +1250,12 @@ def deliver_standalone(project_dir, *, export_profile=None, operation_id=None, c
         if export_profile is not None:
             from lib.media_profiles import get_profile
             get_profile(export_profile)
-        clips = [row for row in first_cut_candidates(root) if row['status'] == 'candidate']
+        clips = _editable_clips(root, [row for row in first_cut_candidates(root) if row['status'] == 'candidate'],
+                                opening_excerpt, cutaway)
         operation_id = 'deliver-' + execution._digest(_compose_bindings(root, clips, export_profile, cards))[:24]
     cut = compose_first_cut(root, compose=compose, title_cards=cards,
-                            export_profile=export_profile, operation_id=operation_id)
+                            export_profile=export_profile, operation_id=operation_id,
+                            reuse_matching_export=reuse_matching_export, opening_excerpt=opening_excerpt, cutaway=cutaway)
     binding = {'path': _rel(root, cut['path']), 'sha256': cut['sha256']}
     status = first_cut_media_status(root, binding)
     return {'status': 'cut_saved', **first_cut_outcome(root, binding), 'currency': status,
@@ -1180,7 +1360,11 @@ def _cut_reasons(root, cut, *, include_findings=True):
     current_findings = None
     if not reasons:
         candidates = first_cut_candidates(root)
-        current_clips = [row for row in candidates if row['status'] == 'candidate']
+        try:
+            current_clips = _editable_clips(root, [row for row in candidates if row['status'] == 'candidate'],
+                                            record.get('opening_excerpt'), record.get('cutaway'))
+        except ValueError:
+            current_clips = []
         if (_clip_media_bindings(current_clips, title_cards=record.get('title_cards', []))
                 != _clip_media_bindings(record['clips'], placed=True)):
             reasons.append('candidate_bindings_changed')
@@ -1243,6 +1427,7 @@ def disclosure_clip_map(record):
     External completion clips also name their source project."""
     return [{'number': index, 'shot_id': clip['shot_id'], 'attempt_id': clip['attempt_id'],
              'output': clip['output'], 'master_start': clip['master_start'], 'master_end': clip['master_end'],
+             **_source_span(clip),
              **({'source_project': clip['source_project']} if 'source_project' in clip else {})}
             for index, clip in enumerate(record['clips'], 1)]
 

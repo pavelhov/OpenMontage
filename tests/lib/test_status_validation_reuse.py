@@ -578,7 +578,9 @@ def test_openart_schema_validation_drafts_and_optional_cache_metadata(monkeypatc
             connector._validator(schema)
 
 
-def test_local_media_fact_tracks_helper_and_resolved_binary_changes(root, monkeypatch):
+@pytest.mark.parametrize('reuse_scope', ['status', 'delivery'])
+def test_local_media_fact_tracks_helper_and_resolved_binary_changes(root, monkeypatch, reuse_scope):
+    import contextlib
     from lib import production_trim_validation as trim
     for program in ('ffmpeg', 'ffprobe'):
         (root / program).write_text('SYNTHETIC binary v1')
@@ -590,7 +592,8 @@ def test_local_media_fact_tracks_helper_and_resolved_binary_changes(root, monkey
         return trim.trimmed_outgoing_timestamp(root / 'policy.json')
     def read():
         return trim._status_media_fact('SYNTHETIC-probe', ['same-input'], [root / 'policy.json'], compute)
-    with pa.status_reuse():
+    scope = pa.status_reuse if reuse_scope == 'status' else trim._delivery_media_facts
+    with (pa.no_status_reuse() if reuse_scope == 'delivery' else contextlib.nullcontext()), scope():
         assert read() == read() == 1.0 and len(calls) == 1
         monkeypatch.setattr(trim, 'trimmed_outgoing_timestamp', lambda _: 2.0)
         assert read() == 2.0 and len(calls) == 2
@@ -611,3 +614,31 @@ def test_relative_media_paths_without_resolved_bound_source_disable_fact_reuse(r
         assert trim._status_media_fact('relative', ['same'], ['clip.mp4'], compute) == b'original'
         actual.write_bytes(b'changed!')
         assert trim._status_media_fact('relative', ['same'], ['clip.mp4'], compute) == b'changed!'
+
+
+def test_delivery_media_facts_invalidate_and_never_cross_threads_or_tasks(root):
+    from lib import production_trim_validation as trim
+    calls = []
+    source = root / 'policy.json'
+    def compute():
+        calls.append(1)
+        return source.read_bytes()
+    def read():
+        return trim._status_media_fact('SYNTHETIC current file', [], [source], compute)
+    with pa.no_status_reuse(), trim._delivery_media_facts():
+        assert read() == read() == b'v1'
+        assert len(calls) == 1
+        stamp = source.stat()
+        source.write_bytes(b'v2')
+        os.utime(source, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        assert read() == b'v2' and len(calls) == 2
+        def worker():
+            read(); read()
+        thread = threading.Thread(target=worker)
+        thread.start(); thread.join()
+        assert len(calls) == 4
+        async def task():
+            read(); read()
+        asyncio.run(task())
+        assert len(calls) == 6
+        assert read() == b'v2' and len(calls) == 6

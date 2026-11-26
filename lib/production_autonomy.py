@@ -1468,14 +1468,74 @@ def derive_standing_upload_authority(project_dir, *, shot_id, provider, files, a
             'replayed': False, 'provider_calls': 0}
 
 
-def validate_standing_mcp_upload(root, authority, *, files, account, openart_project_id, _historical=False):
+def _refreshed_upload_start_review(root, binding, files, target_path):
+    """Project a later review of the exact retained starting image for receipt reuse."""
+    from lib import production_boards as boards
+    from lib.shot_contract import review_digest
+    source = binding.get('source_binding', {})
+    frame = source.get('frame_input', {})
+    if (binding.get('policy_fallback') or source.get('reference_mode') != 'frame_conditioned'
+            or frame.get('role') != 'start_frame'
+            or frame.get('path') != target_path
+            or not any(f['path'] == target_path and f['sha256'] == frame['sha256'] for f in files)
+            or not (root / boards.ARTIFACT).is_file()):
+        return None
+    asset_id = frame['asset_id']
+    earlier = frame['review_sha256']
+    refs = [i for i, ref in enumerate(source['references']) if ref['id'] == asset_id
+            and ref['role'] == 'start_frame' and ref['sha256'] == frame['sha256'] and ref['review_sha256'] == earlier]
+    if len(refs) != 1:
+        return None
+    pack = boards.load_board_pack(root)
+    observation = boards._observation(pack, asset_id, 'start_frame')
+    if (not observation or observation['review']['status'] != 'pass'
+            or boards.starting_image_blockers(root, binding['shot_id'])):
+        return None
+    current = observation['review']
+    current_digest = review_digest(current)
+    if (current['subject_sha256'] != frame['sha256'] or current['story_revision'] != source['story_revision']
+            or current_digest == earlier):
+        return None
+    if not any(row['asset_id'] == asset_id and 'start_frame' in row['roles']
+            and row['review']['status'] == 'pass' and row['review']['subject_sha256'] == frame['sha256']
+            and row['review']['story_revision'] == source['story_revision'] and review_digest(row['review']) == earlier
+            for row in pack['observations']):
+        return None
+    refreshed = copy.deepcopy(binding)
+    refreshed_source = refreshed['source_binding']
+    refreshed_source['frame_input']['review_sha256'] = current_digest
+    refreshed_source['references'][refs[0]]['review_sha256'] = current_digest
+    return refreshed
+
+
+def validate_standing_mcp_upload(root, authority, *, files, account, openart_project_id,
+                                 _historical=False, _recorded_start_path=None):
     binding = authority.get('derived_from_standing_run', {})
-    _, expected, _ = _standing_upload_material(Path(root).resolve(), shot_id=binding['shot_id'], provider='openart_mcp',
-        files=[r['path'] for r in files], account=binding['account'], openart_project_id=openart_project_id,
-        policy_fallback_call_id=(binding.get('policy_fallback') or {}).get('call_id'),
-        **({'_historical_binding': binding} if _historical else {}))
-    if authority != expected or account.get('uid_sha256') != authority['account_uid_sha256'] or files != authority['files']:
+    root = Path(root).resolve()
+    if account.get('uid_sha256') != authority['account_uid_sha256'] or files != authority['files']:
         raise StandingSetupRequired('current upload account/source/run authority differs')
+    kwargs = dict(shot_id=binding['shot_id'], provider='openart_mcp',
+        files=[r['path'] for r in files], account=binding['account'], openart_project_id=openart_project_id,
+        policy_fallback_call_id=(binding.get('policy_fallback') or {}).get('call_id'))
+    try:
+        _, expected, _ = _standing_upload_material(root, **kwargs,
+            **({'_historical_binding': binding} if _historical else {}))
+    except ValueError:
+        if not (_historical and _recorded_start_path):
+            raise
+        current = _refreshed_upload_start_review(root, binding, files, _recorded_start_path)
+        if current is None:
+            raise
+        _, expected, _ = _standing_upload_material(root, **kwargs, _historical_binding=current)
+    else:
+        if authority == expected:
+            return
+        # Fresh sends and retries still require the original exact authority.
+        current = (_refreshed_upload_start_review(root, binding, files, _recorded_start_path)
+                   if _recorded_start_path else None)
+    if current is not None and {**authority, 'derived_from_standing_run': current} == expected:
+        return
+    raise StandingSetupRequired('current upload account/source/run authority differs')
 
 
 # ---------------------------------------------------------------- evidence
@@ -1696,7 +1756,11 @@ def status_reused(key, bases, compute):
     ``bases`` keeps the identical stamp. Outside a scope, under
     :func:`no_status_reuse`, on another thread/task or an unsupported platform or
     filesystem this always recomputes. Exceptions are never retained."""
-    memo = _active_reuse()
+    return _reuse_value(_active_reuse(), key, bases, compute)
+
+
+def _reuse_value(memo, key, bases, compute):
+    """Stamped factual-value memo; caller owns its bounded context and scope."""
     if memo is None:
         return compute()
     bases = tuple(str(Path(b).expanduser().resolve()) for b in bases)
@@ -2642,6 +2706,27 @@ def _generated_carrier_sources(root, pack, frame):
     return sources
 
 
+def _same_run_identity_origin(root, pack, frame, asset, projection, sources):
+    """An identity made from a staged frame cannot also be an input to that frame."""
+    from lib import production_boards as boards
+    anchored = set()
+    supplied = {r['id'] for r in pack['specification']['references']}
+    for reference in projection['assets']:
+        if (reference['role'] == 'identity_reference' and reference['id'] in supplied
+                and sources.get(reference['id']) == {k: reference.get(k) for k in ('path', 'sha256')}):
+            anchored.update(reference['cast_ids'])
+    relevant = set(asset['cast_ids']) & set(projection['implicit_cast_ids'])
+    if relevant <= anchored:
+        return True  # This same-run scene adds no identity needed by this shot.
+    observation = boards._observation(pack, frame['asset_id'], 'start_frame')
+    if not observation or observation['review']['status'] != 'pass':
+        return False
+    identity = {'asset_id': asset['id'], 'path': str(_inside(root, asset['path'])), 'sha256': asset['sha256']}
+    ancestry = _generated_carrier_sources(root, pack, identity)
+    binding = pack['board_bindings'][frame['asset_id']]
+    return ancestry.get(frame['asset_id']) == {k: binding[k] for k in ('path', 'sha256')}
+
+
 def _outgoing_carrier_sources(root, pack, frame, *, visited=None, historical=False):
     """Factual original-input ancestry through an explicitly declared video edge.
 
@@ -2882,6 +2967,7 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
         - {line['speaker_id'] for line in dialogue if line.get('source') != 'offscreen'}
         - set(projection['shot'].get('required_visible_speakers', [])))
     ancestry_checked = False
+    generated_sources = None
     for asset in projection['assets']:
         if asset.get('upstream_source'):
             continue
@@ -2916,6 +3002,8 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
                 sources = (_outgoing_carrier_sources(root, pack, frame,
                     historical=historical is not None or policy_context is not None) if origin.get('upstream_source')
                            else _generated_carrier_sources(root, pack, frame))
+                if origin.get('origin') == 'canonical_image_import':
+                    generated_sources = sources
                 members = [{key: copy.deepcopy(a[key]) for key in ('sha256', 'role', 'cast_ids')}
                     for a in projection['assets'] if a.get('cast_ids')
                     and a['role'] in {'identity_reference', 'start_frame', 'end_frame', 'payoff_board'}
@@ -2935,6 +3023,13 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
                     and _standing_make_video(root, policy)):
                 # Keep every already-proven row unchanged for old-proof replay.
                 # Shared sheets with any relevant visible cast still need proof.
+                continue
+            if (asset['role'] == 'identity_reference' and relevant_cast and generated_sources is not None
+                    and asset['sha256'] not in policy['locked']['sources']
+                    and pack['board_bindings'].get(asset['id'], {}).get('origin') == 'canonical_image_import'
+                    and _standing_make_video(root, policy)
+                    and _same_run_identity_origin(root, pack, frame, asset, projection, generated_sources)):
+                proof['cast'].append([asset['id'], asset['sha256'], frame['sha256']])
                 continue
             raise AutonomyError(f'implicit locked source/cast {asset["id"]} is absent from actual inputs and named board proof')
         proof['cast'].append([asset['id'], asset['sha256'], carriers[0]['sha256']])

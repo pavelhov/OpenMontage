@@ -15,6 +15,14 @@ Direct video references and references used only to compose a starting image
 are different inputs; keep those roles in the existing package. These instructions
 do not change the selected transport, authority or once-only factory contract.
 
+For prop exchanges and physical payoffs, apply the linked visual-development
+method: one staged ownership transfer at a time with other props still, concise
+current owner/color/material, and imminent contact → consequence in its own
+payoff shot. Remove competing handling instead of appending preservation walls;
+put reaction/victory/dialogue adjacent. Coverage follows the story within current
+caps and exact native roles, not a fixed four-image/four-group recipe. Internal
+cuts in prompt text do not create an unsupported native multi-clip control.
+
 ## Choose and prepare a route
 
 1. Refresh stale discovery and account observations through the signed-in connector, not HTTP or local credentials. Call `mcp__codex_apps__openart_openart_model_list({})`, call `mcp__codex_apps__openart_openart_model_form_get({model, mode})` for each listed video model/mode, and call `mcp__codex_apps__openart_openart_account_get({})`. Preserve each exact `structuredContent` result and its tool name, arguments, and observation time.
@@ -24,6 +32,30 @@ do not change the selected transport, authority or once-only factory contract.
 5. Build controls from the exact form. Put its declared non-media controls in `native_params`, preserving structured settings such as Kling's `multiPrompt` when the selected branch allows them; attach source media as `input_assets` with native roles. Use the provider's real upload receipt/reference. Never fabricate a URL or reference object, discard an unsupported control, or substitute prompt text for one.
 6. For a normal image-to-video shot built from a board, bind the starting board as `first_frame`. Treat the ending board as the reviewed target state for the shot. It does not require a native `last_frame` pin. Add both native `first_frame` and `last_frame` assets with operation `first_last_frame` only when the user or approved contract explicitly requires an exact pinned ending; the selected `image2video` form must expose its ending-frame control.
 7. Reference-guided generation is a distinct scene treatment. Record `reference_mode: "reference_guided"` on the shot contract or its project default. Use operation `reference_to_video` with mode `element2video`, or operation `shot_video` with SmartShot's `generate-shot-video` mode. Bind cast or environment identity references through those exact native roles. They establish visual identity in a newly generated scene; they are not literal first-frame pins. Switching a boarded shot to this treatment requires a fresh approved contract and a new governed request. Do not downgrade a reference-guided request to image-to-video without approval.
+
+## PixVerse V6 image-to-video
+
+For the OpenArt MCP `pixverseV6` `image2video` route, stage visible appearance
+and difficult contacts in the starting image. In the existing shot fields, write
+one performance or causal physical event, its observable end state, and one
+camera direction. Put exact words and speaker timing in `motion.dialogue` and
+mark a speaker `visible` or `offscreen` as staged. Keep offscreen speakers voice
+only with their required contract bindings. Name the isolated physical sounds
+and when they occur in `sound`, with the existing no-BGM clause when applicable.
+Keep `preserve` to consequential identity, body and prop locks for that shot.
+
+Time the behavior and dialogue at performance speed. An already staged discovery
+may need 1–2 seconds of screen time, a gesture or short line 3–4, and a decision
+with a readable reaction 5–8. Account for meaningful silence in the timed
+performance. Use the existing [factory timing calculation](../../../skills/creative/visual-development.md#prospective-factory-action-timing)
+when it applies, and select the shortest supported duration that covers the beat.
+
+Check the exact current form. Use its optional end frame only for a material,
+approved ending composition that can follow physically from the starting image
+in one shot. For a glance, line or simple exit, the visible endpoint in the shot
+fields usually suffices. The observed form exposes no timed intermediate frames or
+dedicated multi-shot control. Stage a new start for a distinct dramatic job and
+connect the shots in the edit.
 
 ## Sound without background music
 
