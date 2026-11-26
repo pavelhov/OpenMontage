@@ -3142,6 +3142,66 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
     return root
 
 
+def test_same_start_bytes_reuse_recorded_upload_after_fresher_review(neutral_package, guided_observations, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as jobs, production_boards as boards
+
+    monkeypatch.setattr(mcp, '_ALLOW_FIXTURE_PRODUCTION', True)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, public_layout=True)
+    pack = boards.load_board_pack(root)
+    source = root / pack['board_bindings']['start']['path']
+    account = mcp.account_summary()
+    project_id = 'fixture-project'
+    authority = pa.derive_standing_upload_authority(root, shot_id='s1', provider='openart_mcp',
+        files=[str(source)], account=account, openart_project_id=project_id)
+    declaration = {'upload_authorization_id': authority['upload_id']}
+    upload = jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration,
+        openart_project_id=project_id)
+    jobs.record_upload_receipt(root, upload_id=upload['upload_id'], result={'projectId': project_id,
+        'results': [{'fileId': 'start-file', 'status': 'SUCCESS', 'visualReference': {
+            'id': 'start-reference', 'type': 'image', 'url': 'https://fixture.invalid/start.png', 'metadata': {}}}]})
+    asset = {'role': 'first_frame', 'source_path': str(source), 'source_sha256': request.file_sha256(source)}
+    original = jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+    assert original['upload_id'] == 'start-reference'
+
+    review = copy.deepcopy(boards._observation(pack, 'start', 'start_frame')['review'])
+    review['review_id'] += '-updated'
+    review['predicates'][0]['evidence'] = 'SYNTHETIC clearer description of the same image.'
+    boards.record_board_review(root, 'start', review, roles=['start_frame'], images=images)
+    before = file_bytes(root)
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id) == original
+    assert jobs.resolve_input_asset(root, asset, account_binding=account, openart_project_id=project_id,
+        _historical=True) == original
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.reuse_uploaded_input_asset(root, {**asset, 'role': 'last_frame'},
+            account_binding=account, openart_project_id=project_id)
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.resolve_input_asset(root, {**asset, 'role': 'reference_image'},
+            account_binding=account, openart_project_id=project_id, _historical=True)
+    assert file_bytes(root) == before
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration, openart_project_id=project_id)
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding={'uid_sha256': '0'*64},
+        openart_project_id=project_id) is None
+    assert jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id='another-project') is None
+    current_authority = authority['authority']
+    changed_scope = copy.deepcopy(current_authority)
+    changed_source = next(ref for ref in changed_scope['derived_from_standing_run']['source_binding']['references']
+                          if ref['id'] == 'start')
+    changed_source['role'] = 'end_frame'
+    with pytest.raises(pa.StandingSetupRequired, match='authority differs'):
+        pa.validate_standing_mcp_upload(root, changed_scope, files=current_authority['files'],
+            account=account, openart_project_id=project_id, _recorded_start_path=str(source))
+    review['review_id'] += '-failed'
+    review['status'] = 'fail'
+    review['predicates'][0]['status'] = 'fail'
+    boards.record_board_review(root, 'start', review, roles=['start_frame'], images=images)
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+    source.write_bytes(source.read_bytes() + b'SYNTHETIC changed source')
+    with pytest.raises(ValueError, match='source hash differs'):
+        jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+
+
 def test_frame_conditioned_prospective_activation_allows_pending_board_observations(neutral_package):
     from lib import production_boards as boards
     root, package, bind = neutral_package

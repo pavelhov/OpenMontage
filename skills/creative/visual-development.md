@@ -214,10 +214,11 @@ state: concise count/owner and distinctive color/material, with only important
 absences. Put changes only in their action. Exclude a stale reference prop when
 needed, rather than copying the past/future inventory or long preserve walls.
 Remove nonessential competing props/handling before adding constraints. Use an isolated prop
-reference when a persistent design or its construction needs one, rather than
-relying on a colour description, while retaining the common clean cast
-anchors for appearance. Do not daisy-chain changing appearances or override that
-anchor with a new scene interpretation.
+reference when a persistent design or its construction needs one. Bind boards for
+a recurring story-critical prop to the same clean design, matching its silhouette,
+material and visible attachments in any reverse or detail view. Retain the
+common clean cast anchors for appearance. Do not daisy-chain changing appearances
+or override that anchor with a new scene interpretation.
 
 Use the existing inventory, shot roles and prompt pack; this guidance adds no
 artifact, mandatory payoff field, generation allowance or approval boundary.
@@ -277,10 +278,16 @@ blanket single-shot rule or fixed count of starts or cuts.
 
 For fast physical action, use concise action windows: one dominant physical event,
 its visible consequence, then a brief purposeful decision or visible realization.
+For a critical action, name the single observable state change in the clip's
+action text and give it a readable before and after.
 Place short dialogue during one simple reaction as the event lands, without
 competing gestures or an idle late speaking window. Timed windows express intent,
-not frame locks; keep the joke visually readable if speech timing drifts. In
-canonical shot fields,
+not frame locks; keep the joke visually readable if speech timing drifts. Time
+competing device effects before or after critical lines in the sound direction.
+When speaker attribution is fragile, frame only the current speaker's mouth.
+Cut to the next speaker for a reply, or carry the reply offscreen over a story
+detail or a reaction framed clear of other mouths.
+In canonical shot fields,
 keep exact spoken words in dialogue, nonverbal sounds in sound direction and
 motion in action; do not repeat the line in each. Preserve required source
 coverage and every intended utterance, then use the compiler's prompt unchanged.
@@ -406,7 +413,13 @@ camera position and lens impression, lighting/weather/time, background
 landmarks, palette/grade, and sound/rhythm. Include `previous_scene_id`,
 `next_scene_id`, `match_strategy`, and `boundary_risk`.
 
-For actual continuation, compare the next entry state with the prior exit state.
+During preparation, compare the immediately preceding clip's planned exit state
+with the next clip's planned entry state. In the existing edit, compare the
+actual last retained frame of the preceding clip with the first retained frame
+of the next clip. Match consequential states for actual continuation.
+For a hard-to-stage physical transition, cut from a readable initiation to a
+clear completed state when the intervening motion adds no story information.
+Match position and direction so the viewer can follow what changed.
 For a fresh vignette, explicitly declare the reset rather than carrying unrelated
 pose, possession or contact forward. State any editorial bridge (cutaway, match
 cut, dissolve, reset or visible transition); do not disguise an uncontrolled

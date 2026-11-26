@@ -44,9 +44,10 @@ def rows(p):
     return {row['shot_id']: row for row in draft.first_cut_candidates(p.root)}
 
 
-def lavfi(path, color, freq, seconds=1.0):
+def lavfi(path, color, freq, seconds=1.0, *, filters=()):
     path.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'color=c={color}:s=160x90:r=30:d={seconds}',
+    picture = ','.join((f'color=c={color}:s=160x90:r=30:d={seconds}', *filters))
+    subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', picture,
                     '-f', 'lavfi', '-i', f'sine=frequency={freq}:sample_rate=48000:duration={seconds}',
                     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', str(path)], check=True)
     return path
@@ -77,7 +78,8 @@ def test_opening_excerpt_replays_exact_later_source_through_delivery(p, monkeypa
     assert [item['shot_id'] for item in result['clips']] == ['reveal', 'entry', 'reveal']
     assert prefix['output'] == reveal['output'] != middle['output']
     assert prefix['source_end_seconds'] == prefix['master_end'] == 0.4
-    assert reveal['master_start'] == 1.4 and 'source_end_seconds' not in reveal
+    assert reveal['master_start'] == 1.4 and not draft._source_span(reveal)
+    assert draft.latest_first_cut(p.root)['opening_excerpt'] == spec
     assert draft.deliver_standalone(p.root, opening_excerpt=spec)['first_cut'] == result['first_cut']
     for end in (1, 0, True, float('nan'), 0.9999):
         with pytest.raises(ValueError, match='shorter prefix'):
@@ -87,6 +89,83 @@ def test_opening_excerpt_replays_exact_later_source_through_delivery(p, monkeypa
     candidates[1]['duration_seconds'] = 1.0
     plain = draft.deliver_standalone(p.root)
     assert plain['first_cut'] != result['first_cut'] and len(plain['clips']) == 2
+
+
+@needs_ff
+def test_later_reveal_uses_only_the_remainder_and_keeps_its_title_card(p, monkeypatch):
+    p.generate('entry')
+    entry = draft.first_cut_candidates(p.root)[0]
+    monkeypatch.setattr(subprocess, 'run', REAL_RUN)
+    monkeypatch.setattr(shutil, 'which', REAL_WHICH)
+    middle = lavfi(p.root / 'assets/video/entry.mp4', 'red', 440)
+    source = lavfi(p.root / 'assets/video/interior.mp4', 'blue', 660, filters=(
+        "drawbox=c=lime:t=fill:enable='gte(t,0.4)'",
+        "drawbox=c=yellow:t=fill:enable='gte(t,0.7)'",
+    ))
+    candidates = [{**entry, 'shot_id': path.stem, 'duration_seconds': 1.0,
+                   'output': {'path': str(path.relative_to(p.root)), 'sha256': file_sha256(path)}}
+                  for path in (middle, source)]
+    monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: copy.deepcopy(candidates))
+    captured = []
+
+    def compose(inputs):
+        captured.append(inputs['edit_decisions'])
+        return VideoCompose().execute(inputs)
+
+    spec = {'shot_id': 'interior', 'end_seconds': 0.4004, 'reveal_start_seconds': 0.7004}
+    cards = [{'before_shot_id': 'interior', 'text': 'The reveal', 'duration_seconds': 0.2}]
+    result = draft.deliver_standalone(p.root, opening_excerpt=spec, title_cards=cards, compose=compose)
+    assert result['cut_status'] == 'complete'
+    assert result['currency'] == result['annotation_currency'] == {'status': 'current', 'reasons': []}
+    assert result['technical']['duration_seconds'] == pytest.approx(1.9, abs=0.04)
+    assert result['audio'] == 'native_source' and result['technical']['has_audio']
+    assert captured[0]['metadata']['preserve_source_audio'] is True
+    assert [(cut['id'], cut['in_seconds'], round(cut['out_seconds'], 3)) for cut in captured[0]['cuts']] == [
+        ('placement-1', 0, 0.4), ('entry', 0, 1), ('title-interior', 0, 0.2), ('interior', 0.7, 1)]
+    assert captured[0]['cuts'][0]['source'] == captured[0]['cuts'][3]['source'] == str(source)
+    prefix, intermediate, reveal = result['clips']
+    assert prefix['output'] == reveal['output'] == candidates[1]['output']
+    assert prefix['output']['sha256'] == file_sha256(source)
+    assert draft._source_span(prefix) == {'source_end_seconds': 0.4}
+    assert draft._source_span(reveal) == {'source_start_seconds': 0.7, 'source_end_seconds': 1.0}
+    card, = result['title_cards']
+    assert prefix['master_start'] == 0
+    assert prefix['master_end'] == intermediate['master_start'] == 0.4
+    assert intermediate['master_end'] == card['master_start'] == 1.4
+    assert card['master_end'] == reveal['master_start'] == 1.6
+    assert reveal['master_end'] == 1.9
+    assert draft.latest_first_cut(p.root)['opening_excerpt'] == {**spec, 'end_seconds': 0.4,
+                                                                 'reveal_start_seconds': 0.7}
+    intent = read(Path(result['export_path']).with_name('compose-intent.json'))
+    assert intent['clips'][0]['output'] == intent['clips'][2]['output'] == candidates[1]['output']
+    assert draft._source_span(intent['clips'][0]) == draft._source_span(prefix)
+    assert draft._source_span(intent['clips'][2]) == draft._source_span(reveal)
+
+    def pixel(at):
+        frame = REAL_RUN(['ffmpeg', '-v', 'error', '-ss', str(at), '-i', result['export_path'],
+                          '-frames:v', '1', '-vf', 'crop=2:2:0:0', '-pix_fmt', 'rgb24',
+                          '-f', 'rawvideo', 'pipe:1'], capture_output=True, check=True).stdout
+        return tuple(1 if channel > 128 else 0 for channel in frame[:3])
+
+    assert [pixel(at) for at in (0.15, 0.85, 1.5, 1.75)] == [
+        (0, 0, 1), (1, 0, 0), (0, 0, 0), (1, 1, 0)]
+    replay = draft.deliver_standalone(p.root, opening_excerpt=spec, compose=compose)
+    assert replay['first_cut'] == result['first_cut'] and replay['operation_id'] == result['operation_id']
+    assert replay['export'] == result['export']
+    with pytest.raises(ValueError, match='different clips'):
+        draft.deliver_standalone(p.root, opening_excerpt={**spec, 'reveal_start_seconds': 0.8},
+                                 operation_id=result['operation_id'], compose=compose)
+    for start in (None, True, '0.7', float('nan'), float('inf'), -float('inf'), 0.39, 1, 0.9999):
+        with pytest.raises(ValueError, match='reveal_start_seconds'):
+            draft.deliver_standalone(p.root, opening_excerpt={**spec, 'reveal_start_seconds': start}, compose=compose)
+    with pytest.raises(ValueError, match='retain visible footage'):
+        draft.deliver_standalone(p.root, opening_excerpt={**spec, 'reveal_start_seconds': 0.99}, compose=compose)
+    with pytest.raises(ValueError, match='requires shot_id and end_seconds'):
+        draft.deliver_standalone(p.root, opening_excerpt={'shot_id': 'interior', 'reveal_start_seconds': 0.7},
+                                 compose=compose)
+    with pytest.raises(ValueError, match='shorter prefix'):
+        draft.deliver_standalone(p.root, opening_excerpt={**spec, 'shot_id': 'missing'}, compose=compose)
+    assert len(captured) == len(draft._cut_records(p.root)) == 1
 
 
 @needs_ff

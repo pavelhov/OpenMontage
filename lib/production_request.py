@@ -144,6 +144,11 @@ def _seconds(value):
     return ('%.3f' % value).rstrip('0').rstrip('.') + 's'
 
 
+def _offscreen_only_speakers(shot):
+    return {line['speaker_id'] for line in shot['dialogue'] if line['source'] == 'offscreen'} - set(
+        shot['required_visible_speakers'])
+
+
 def _shootable_rows(contract, shot, index, reference_free):
     """Prospective shootable projection: each authored direction stays a literal
     span; IDs, completion flags, roles, hashes and reviews stay in bindings."""
@@ -210,6 +215,25 @@ def _shootable_rows(contract, shot, index, reference_free):
     if 'sound' in shot:
         rows.append(_row(shot['sound'], base + '/sound', 'Sound: '))
     return rows
+
+
+def _qualify_offscreen_cast(packet):
+    """Change only rendered wrappers, keeping frozen source packet bytes stable."""
+    offscreen = _offscreen_only_speakers(packet['shot'])
+    if not offscreen:
+        return packet
+    occurrences = []
+    prefix = '/shot_contract/cast_names/'
+    for row in packet['occurrences']:
+        if row['source_pointer'].startswith(prefix) and row['before'] in {'Characters in this shot: ', ' and '}:
+            speaker_id = row['source_pointer'][len(prefix):].replace('~1', '/').replace('~0', '~')
+            row = dict(row)
+            if row['before'] == 'Characters in this shot: ':
+                row['before'] = 'Cast and voices: '
+            if speaker_id in offscreen:
+                row['after'] = ' (speaks from off screen only)' + row['after']
+        occurrences.append(row)
+    return {**packet, 'occurrences': occurrences}
 
 
 def _shootable_scene_rows(scene, si, rows):
@@ -500,8 +524,10 @@ def compile_prompt(project_dir, shot_id, *, native=None):
     return _compile_packet(packet)
 
 
-def _compile_packet(packet, *, native_pointer='/params/prompt'):
+def _compile_packet(packet, *, native_pointer='/params/prompt', qualify_offscreen=True):
     if packet['binding'].get('prompt_compiler') == SHOOTABLE_COMPILER:
+        if qualify_offscreen:
+            packet = _qualify_offscreen_cast(packet)
         return _compile_shootable(packet, native_pointer)
     prompt, coverage = '', []
     for row in packet['occurrences']:
@@ -625,8 +651,10 @@ def _h3_alignment(packet, input_assets=None):
     return ('\n'.join(lines) + '\n\n') if lines else ''
 
 
-def _compile_h3_packet(packet, input_assets=None):
+def _compile_h3_packet(packet, input_assets=None, *, qualify_offscreen=True):
     """Literal H3 rendering of the same bound shot; no rewriting or new authority."""
+    if qualify_offscreen:
+        packet = _qualify_offscreen_cast(packet)
     shot = packet['shot']
     dialogue = (sorted(shot['dialogue'], key=lambda line: line['start_seconds'])
                 if 'internal_shots' in shot else shot['dialogue'])
@@ -749,13 +777,17 @@ def _authored_no_background_music(packet):
                           packet['shot'].get('sound', ''), re.IGNORECASE))
 
 
-def _historical_h3_prompts(packet, compiled):
-    prompts = [compiled['prompt']]
+def _historical_h3_compilations(packet, input_assets):
+    legacy = _compile_h3_packet(packet, input_assets)
+    compilations = [legacy]
+    if _offscreen_only_speakers(packet['shot']):
+        legacy = _compile_h3_packet(packet, input_assets, qualify_offscreen=False)
+        compilations.append(legacy)
     if _authored_no_background_music(packet):
         # Earlier H3 projections kept this intent only in overall_soundscape.
         # Its native bytes and coverage remain valid frozen evidence.
-        prompts.append(compiled['prompt'].removesuffix('non_diegetic_music: N/A\n'))
-    return prompts
+        compilations.append({**legacy, 'prompt': legacy['prompt'].removesuffix('non_diegetic_music: N/A\n')})
+    return compilations
 
 
 def historical_prompt_matches(prompt, canonical):
@@ -777,19 +809,27 @@ def historical_preparation_matches(prompt, coverage, canonical):
 
 
 def _compile_provider_packet(packet, *, provider, model=None, historical=False, input_assets=None):
-    if not historical and _h3_projection(packet, provider, model):
+    h3 = _h3_projection(packet, provider, model)
+    if not historical and h3:
         return _compile_h3_packet(packet, input_assets)
-    compiled = _compile_packet(packet, native_pointer='/input/prompt' if provider == 'spicy' else '/arguments/prompt' if provider == 'grok_cli' else ('/params/sceneDescription' if provider == 'openart_mcp' and model == 'smart-shot' else '/params/prompt'))
+    native_pointer = ('/input/prompt' if provider == 'spicy' else '/arguments/prompt' if provider == 'grok_cli' else
+                      '/params/sceneDescription' if provider == 'openart_mcp' and model == 'smart-shot' else '/params/prompt')
+    # The generic fallback for a retained H3 take predates both its native
+    # renderer and the offscreen qualifier. Current H3 has only native output.
+    compiled = _compile_packet(packet, native_pointer=native_pointer, qualify_offscreen=not h3)
     if not historical and _no_music_default(packet):
         compiled['prompt'] += NO_MUSIC_DIRECTION
     if provider == 'grok_cli':
         from tools._grok_cli_media import validate_prompt
-        compiled['prompt'] = validate_prompt(compiled['prompt'])
+        # Reconstruction can generate a longer current spelling alongside a
+        # valid frozen spelling. Only dispatch applies the live length limit.
+        compiled['prompt'] = (compiled['prompt'].rstrip('\n\r') if historical
+                              else validate_prompt(compiled['prompt']))
     if historical and packet['binding'].get('prompt_compiler') == SHOOTABLE_COMPILER:
         compiled['_historical_prompt_variants'] = [compiled['prompt']]
         compiled['_historical_compilations'] = [{key: compiled[key] for key in ('prompt', 'coverage')}]
-        # Retained spellings predate the neutral ending label. Compile each
-        # exact historical wrapper with its own offsets; never rewrite originals.
+        # Compile each retained cast/ending spelling with its own literal offsets.
+        older_packets = []
         for action_label in ('Main action: ', 'Main action (one continuous beat): '):
             legacy = copy.deepcopy(packet)
             for row in legacy['occurrences']:
@@ -797,18 +837,18 @@ def _compile_provider_packet(packet, *, provider, model=None, historical=False, 
                     row['before'] = 'Ending frame (the action is finished on screen): '
                 if row['source_pointer'].endswith('/dominant_action') and row['before'] == 'Main action: ':
                     row['before'] = action_label
-            legacy_compiled = _compile_packet(legacy, native_pointer='/arguments/prompt' if provider == 'grok_cli' else
-                ('/params/sceneDescription' if provider == 'openart_mcp' and model == 'smart-shot' else '/params/prompt'))
-            legacy_prompt = legacy_compiled['prompt']
-            if provider == 'grok_cli':
-                legacy_prompt = validate_prompt(legacy_prompt)
+            older_packets.append(legacy)
+        if not h3 and _offscreen_only_speakers(packet['shot']):
+            older_packets.append(packet)
+        for legacy_packet in older_packets:
+            legacy = _compile_packet(legacy_packet, native_pointer=native_pointer, qualify_offscreen=False)
+            legacy_prompt = legacy['prompt'].rstrip('\n\r') if provider == 'grok_cli' else legacy['prompt']
             compiled['_historical_prompt_variants'].append(legacy_prompt)
-            compiled['_historical_compilations'].append({'prompt': legacy_prompt, 'coverage': legacy_compiled['coverage']})
-    if historical and _h3_projection(packet, provider, model):
-        native_compiled = _compile_h3_packet(packet, input_assets)
-        for prompt in _historical_h3_prompts(packet, native_compiled):
-            compiled['_historical_prompt_variants'].append(prompt)
-            compiled['_historical_compilations'].append({'prompt': prompt, 'coverage': native_compiled['coverage']})
+            compiled['_historical_compilations'].append({'prompt': legacy_prompt, 'coverage': legacy['coverage']})
+    if historical and h3:
+        for variant in _historical_h3_compilations(packet, input_assets):
+            compiled['_historical_prompt_variants'].append(variant['prompt'])
+            compiled['_historical_compilations'].append({key: variant[key] for key in ('prompt', 'coverage')})
     return compiled
 
 
@@ -1331,15 +1371,16 @@ def _validate_compiled(compiled, inputs, native, profile, packet, *, historical=
         if prompt != expected:
             raise ValueError('internal-shot prompt differs from exact authored projection')
     if override is None and _h3_projection(packet, native.get('provider'), native.get('model')):
-        h3 = _compile_h3_packet(packet, native.get('input_assets'))
+        assets = native.get('input_assets')
+        candidates = (_historical_h3_compilations(packet, assets) if historical
+                      else [_compile_h3_packet(packet, assets)])
         mapping = _ready_mcp_reference_mapping(inputs['project_dir'], packet,
-            native.get('input_assets', []), native['body'].get('projectId'), native=native)
-        prompts = _historical_h3_prompts(packet, h3) if historical else [h3['prompt']]
-        expected = [prompt + mapping for prompt in prompts]
+            assets or [], native['body'].get('projectId'), native=native)
+        h3 = next((candidate for candidate in candidates if prompt == candidate['prompt'] + mapping), None)
+        if not historical and h3 is None:
+            raise ValueError('H3 prompt differs from bound native roles or literal projection')
         # Frozen generic originals retain their original complete coverage.
-        if not historical or prompt in expected:
-            if prompt not in expected:
-                raise ValueError('H3 prompt differs from bound native roles or literal projection')
+        if h3 is not None:
             rows = [row for row in rows if not _h3_administrative_row(packet, row)]
             canonical = {span['source_pointer']: span for span in h3['coverage']}
             for pointer, alias in canonical.items():
@@ -1858,6 +1899,21 @@ def _artifact_pointer(root, relative):
 COMPACT_AUTHORING_FORM = 'shot_local_v1_compact_v1'
 
 
+def compact_video_roles(shot):
+    """Project the compact shot's native consumers before or after script approval."""
+    if 'roles' in shot:
+        return copy.deepcopy(shot['roles'])
+    frame_input = shot.get('motion', {}).get('frame_input')
+    roles = []
+    for board in shot.get('boards', []):
+        start = {'asset_id': board['slot_id'], 'role': 'start_frame'}
+        role = start if frame_input == start else {'asset_id': board['slot_id'], 'role': board['role']}
+        if 'time_seconds' in board:
+            role['time_seconds'] = board['time_seconds']
+        roles.append(role)
+    return roles
+
+
 def _expand_compact_package(package):
     """Expand administrative repetition only; retain the bound source unchanged."""
     from lib.shot_contract import PROJECT_PREDICATES, SHOT_PREDICATES
@@ -1920,7 +1976,6 @@ def _expand_compact_package(package):
         if (not isinstance(deps, list) or any(not isinstance(dep, str) or not dep.strip() for dep in deps)
                 or len(set(deps)) != len(deps)):
             raise ValueError('compact video dependencies need unique explicit shot IDs')
-        roles = []
         for board in shot['boards']:
             if (isinstance(board, dict) and isinstance(board.get('upstream_source'), dict)
                     and 'prompt' not in board):
@@ -1950,15 +2005,11 @@ def _expand_compact_package(package):
                 raise ValueError('unsafe compact board slot ID')
             nodes.append({k: copy.deepcopy(v) for k, v in board.items() if k not in {'cast_ids', 'time_seconds'}})
             nodes[-1].update(shot_id=sid, output_path='assets/images/candidates/' + slot + '.png')
-            roles.append({'asset_id': slot, 'role': ('start_frame'
-                if motion.get('frame_input') == {'asset_id': slot, 'role': 'start_frame'} else board['role']),
-                **({'time_seconds': board['time_seconds']} if 'time_seconds' in board else {})})
             assets.append({'id': slot, 'role': board['role'], 'cast_ids': copy.deepcopy(board['cast_ids']),
                 **({'time_seconds': board['time_seconds']} if 'time_seconds' in board else {})})
             if 'upstream_source' in board:
                 assets[-1]['upstream_source'] = copy.deepcopy(board['upstream_source'])
-        if 'roles' in shot:
-            roles = copy.deepcopy(shot['roles'])
+        roles = compact_video_roles(shot)
         _validate_consumer_roles(roles)
         mappings.append({'shot_id': sid, 'roles': roles,
                          'video_dependencies': copy.deepcopy(shot['video_dependencies'])})
@@ -2440,8 +2491,11 @@ def _duration_upper_bound(schema):
     return min(bounds) if bounds else None
 
 
-def validate_action_duration(shot, *, branches, settings):
-    """Require the shortest exact-route whole second for prospective shootable work.
+ACTION_TAIL_SECONDS = 0.5
+
+
+def recommend_action_duration(shot, *, branches, settings):
+    """Find the shortest exact-route whole second for prospective shootable work.
 
     Callers own the prospective/replay boundary. This reads existing action and
     dialogue fields and never rewrites authored planning or grants extra attempts.
@@ -2472,7 +2526,7 @@ def validate_action_duration(shot, *, branches, settings):
                 or not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end):
             raise ValueError(f'shot {sid} has invalid dialogue timing')
         endings.append(end)
-    required = math.ceil(max(endings) + .5)
+    required = math.ceil(max(endings) + ACTION_TAIL_SECONDS)
     schemas = []
     for branch in branches:
         selected = [(branch['settings'].get(key), settings[key])
@@ -2495,8 +2549,13 @@ def validate_action_duration(shot, *, branches, settings):
     if duration is None:
         raise ValueError(f'shot {sid} needs at least {required}s including 0.5s tail, beyond the selected native duration choices; '
                          'split the beat and rebase each clip timing before generation within existing authority')
+    return duration
+
+
+def validate_action_duration(shot, *, branches, settings):
+    duration = recommend_action_duration(shot, branches=branches, settings=settings)
     if type(shot.get('duration_seconds')) not in (int, float) or shot['duration_seconds'] != duration:
-        raise ValueError(f'shot {sid} authored duration {shot.get("duration_seconds")}s includes excess padding or cuts off action/dialogue; '
+        raise ValueError(f'shot {shot["id"]} authored duration {shot.get("duration_seconds")}s includes excess padding or cuts off action/dialogue; '
                          f'use {duration}s and rebase the authored plan before generation')
     return duration
 

@@ -807,10 +807,12 @@ def _title_cards_intact(root, record):
                for card in record.get('title_cards', []))
 
 
-def _with_opening_excerpt(clips, excerpt):
+def _with_opening_excerpt(root, clips, excerpt):
     if excerpt is None:
         return clips
-    if not isinstance(excerpt, dict) or set(excerpt) != {'shot_id', 'end_seconds'}:
+    required = {'shot_id', 'end_seconds'}
+    if (not isinstance(excerpt, dict) or not required <= excerpt.keys()
+            or excerpt.keys() - required - {'reveal_start_seconds'}):
         raise ValueError('opening excerpt requires shot_id and end_seconds')
     end = excerpt['end_seconds']
     source = next((clip for clip in clips if clip['shot_id'] == excerpt['shot_id']), None)
@@ -819,7 +821,20 @@ def _with_opening_excerpt(clips, excerpt):
             or not 0 < round(end, 3) < round(source['duration_seconds'], 3)):
         raise ValueError('opening excerpt must be a shorter prefix of a playable project shot')
     end = round(end, 3)
-    return [{**source, 'duration_seconds': end, 'source_end_seconds': end}, *clips]
+    prefix = {**source, 'duration_seconds': end, 'source_end_seconds': end}
+    if 'reveal_start_seconds' not in excerpt:
+        return [prefix, *clips]
+    start, duration = excerpt['reveal_start_seconds'], source['duration_seconds']
+    if (type(start) not in (int, float) or not 0 < start < duration
+            or not end <= round(start, 3) < round(duration, 3)):
+        raise ValueError('reveal_start_seconds must be at or after the excerpt end and inside the same shot')
+    start = round(start, 3)
+    from lib.production_trim_validation import trimmed_outgoing_timestamp
+    if start > trimmed_outgoing_timestamp(root / source['output']['path']):
+        raise ValueError('reveal_start_seconds must retain visible footage')
+    reveal = {**source, 'duration_seconds': duration - start,
+              'source_start_seconds': start, 'source_end_seconds': duration}
+    return [prefix, *(reveal if clip is source else clip for clip in clips)]
 
 
 def _with_cutaway(root, clips, cutaway):
@@ -853,12 +868,14 @@ def _editable_clips(root, clips, opening_excerpt, cutaway):
     if (isinstance(opening_excerpt, dict) and isinstance(cutaway, dict)
             and opening_excerpt.get('shot_id') in (cutaway.get('shot_id'), cutaway.get('insert_shot_id'))):
         raise ValueError('opening excerpt and cutaway must use separate shots')
-    return _with_opening_excerpt(_with_cutaway(root, clips, cutaway), opening_excerpt)
+    return _with_opening_excerpt(root, _with_cutaway(root, clips, cutaway), opening_excerpt)
 
 
 def _extra_placement(clip):
-    return (clip.get('source_start_seconds', 0) > 0
-            or 'source_end_seconds' in clip and 'source_start_seconds' not in clip)
+    # One-sided bounds identify the cold open and the post-cutaway tail.
+    if 'source_end_seconds' in clip:
+        return 'source_start_seconds' not in clip
+    return clip.get('source_start_seconds', 0) > 0
 
 
 def _source_span(clip):
@@ -977,8 +994,9 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
     (None keeps the latest cut's cards, [] removes them). ``source_clips``
     registers exact external completion clips for shots this project cannot
     place; registrations persist for later calls. An optional ``opening_excerpt``
-    places a prefix of one current clip before the normal sequence. ``cutaway``
-    places a second clip inside a continuous source performance."""
+    places a prefix of one current clip before the normal sequence, with an
+    optional ``reveal_start_seconds`` for the later placement. ``cutaway`` places
+    a second clip inside a continuous source performance."""
     from lib import production_execution as execution
     from lib.shot_contract import contract_digest
     from lib.events import emit_event
@@ -1191,6 +1209,8 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         record['title_cards'] = placed_cards
     if opening_excerpt is not None:
         record['opening_excerpt'] = {'shot_id': clips[0]['shot_id'], 'end_seconds': clips[0]['source_end_seconds']}
+        if 'reveal_start_seconds' in opening_excerpt:
+            record['opening_excerpt']['reveal_start_seconds'] = round(opening_excerpt['reveal_start_seconds'], 3)
     if cutaway is not None:
         record['cutaway'] = {**cutaway, 'at_seconds': round(cutaway['at_seconds'], 3)}
     if export_profile is not None:

@@ -3861,10 +3861,11 @@ def draft_motion_preparation(project_dir, action, *, output_path=None, compiled_
         files = list(dict.fromkeys(str(_inside(frame['path'], root)) for frame in frames))
         reused = []
         normalized = _openart_controls(inputs)
-        for field, selector in (('image_path', 'image_upload_id'), ('last_image_path', 'end_image_upload_id')):
+        for field, selector, role in (('image_path', 'image_upload_id', 'first_frame'),
+                                      ('last_image_path', 'end_image_upload_id', 'last_frame')):
             if field not in normalized:
                 continue
-            asset = {'source_path': normalized[field]}
+            asset = {'source_path': normalized[field], 'role': role}
             if selector in inputs:
                 asset['upload_id'] = inputs[selector]
             bound = jobs.reuse_uploaded_input_asset(root, asset,

@@ -1154,7 +1154,7 @@ def _media_type(path):
     if kind not in {'image','video','audio'}: _fail('source_invalid','source must be an identified image, video, or audio file')
     return kind
 
-def _upload_authority(root, files, declaration, account, project_id, *, _historical=False):
+def _upload_authority(root, files, declaration, account, project_id, *, _historical=False, _recorded_start_path=None):
     if not isinstance(declaration,dict) or set(declaration)!={'upload_authorization_id'}:
         _fail('upload_authority_required','select one retained fresh upload authorization ID; caller declarations cannot grant authority')
     aid=_id(declaration['upload_authorization_id'])
@@ -1175,7 +1175,7 @@ def _upload_authority(root, files, declaration, account, project_id, *, _histori
         from lib.production_autonomy import validate_standing_mcp_upload
         try:
             validate_standing_mcp_upload(root, authority, files=files, account=account, openart_project_id=project_id,
-                **({'_historical': True} if _historical else {}))
+                _historical=_historical, _recorded_start_path=_recorded_start_path)
         except (ValueError, OSError, KeyError, TypeError) as exc:
             _fail('upload_authority_invalid', 'current standing source-transfer authority invalid: ' + str(exc))
     return authority,mcp.digest(authority)
@@ -1481,7 +1481,7 @@ def resolve_input_asset(project_dir, asset, *, account_binding, openart_project_
             or frozen['authorization_sha256']!=r['authorization_sha256']):
         _fail('upload_receipt_invalid','reference differs from the immutable original ordered upload batch')
     authority,authsha=_upload_authority(root,frozen['manifest'],frozen['billing_declaration'],account_binding,frozen['project_id'],
-        _historical=_historical)
+        _historical=_historical, _recorded_start_path=str(path) if asset.get('role') == 'first_frame' else None)
     if authsha!=frozen['authorization_sha256']:
         _fail('upload_authority_invalid','original source-transfer authority changed')
     if policy_fallback_call_id is not None:

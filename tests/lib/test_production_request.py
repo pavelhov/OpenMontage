@@ -1300,6 +1300,9 @@ def test_shootable_prompt_is_clean_named_and_fully_covered(tmp_path):
     for leak in ('Endpoint completion', 'unknown', 'Cast ids', 'doctor', 'identity_reference',
                  'start_frame', 'Reference', 'sha256', '_'):
         assert leak not in prompt
+    assert ('Cast and voices: Tung, the honey-brown cylindrical wooden figure and '
+            'Sahur, the tall pale nurse (speaks from off screen only).') in prompt
+    assert 'Characters in this shot:' not in prompt
     assert ('Spoken line 1: Tung, the honey-brown cylindrical wooden figure (on screen), from 1s to 2s, '
             'says exactly: "Help me."') in prompt
     assert ('Spoken line 2: Sahur, the tall pale nurse (off screen, voice only), from 3s to 4.5s, '
@@ -1323,6 +1326,40 @@ def test_shootable_prompt_is_clean_named_and_fully_covered(tmp_path):
             '/shot_contract/shots/0/dialogue/1/text', '/shot_contract/shots/0/allowed_transformations/0/description',
             '/scene_plan/scenes/0/framing'} <= pointers
     assert request.compile_prompt(root, 'entry') == compiled  # deterministic replay
+
+
+def test_pixverse_keeps_shot_context_separate_from_native_speech(tmp_path):
+    root, _ = shootable_project(tmp_path)
+    path = root / 'artifacts/script.json'
+    script = json.loads(path.read_text())
+    context = 'Tung bends the fork because it is caught in the table.'
+    script['sections'][0]['text'] = context
+    write(path, script)
+
+    compiled = request.compile_provider_prompt(root, 'entry',
+                                               provider='openart_mcp', model='pixverseV6')
+    prompt = compiled['prompt']
+    assert f'Story context (do not speak or print): {context}' in prompt
+    assert prompt.count('Help me.') == prompt.count('Bro, let go of the fork.') == 1
+    assert '(off screen, voice only)' in prompt
+    assert 'Sound: Dialogue and cutlery clatter SFX only; no background music.' in prompt
+
+
+def test_shootable_cast_qualifier_does_not_apply_to_a_speaker_with_both_sources(tmp_path):
+    from lib.shot_contract import project_review_subject, shot_review_subject
+    root, contract = shootable_project(tmp_path)
+    shot = contract['shots'][0]
+    shot['dialogue'].append(dict(speaker_id='doctor', source='visible', text='Now.',
+                                 start_seconds=5, end_seconds=6))
+    shot['required_visible_speakers'].append('doctor')
+    contract['project_review']['subject_sha256'] = project_review_subject(contract)
+    for item in contract['shots']:
+        item['review']['subject_sha256'] = shot_review_subject(contract, item['id'])
+    write(root / 'artifacts/shot_contract.json', contract)
+    prompt = request.compile_prompt(root, 'entry')['prompt']
+    assert 'Sahur, the tall pale nurse (speaks from off screen only)' not in prompt
+    assert 'Sahur, the tall pale nurse (off screen, voice only), from 3s to 4.5s' in prompt
+    assert 'Sahur, the tall pale nurse (on screen), from 5s to 6s' in prompt
 
 
 def test_shootable_castless_shot_needs_no_dummy_names(tmp_path):
@@ -1365,7 +1402,9 @@ def test_shootable_ending_label_preserves_authored_state(tmp_path, end_state):
     ('openart_cli', None), ('grok_cli', None), ('openart_mcp', 'fixture-model'), ('openart_mcp', 'smart-shot')])
 @pytest.mark.parametrize('labels', ['neutral', 'old_ending', 'old_ending_and_action'])
 @pytest.mark.parametrize('no_music', [False, True])
-def test_historical_shootable_labels_keep_exact_original_coverage(tmp_path, provider, model, labels, no_music):
+@pytest.mark.parametrize('qualified_cast', [False, True])
+def test_historical_shootable_labels_keep_exact_original_coverage(tmp_path, provider, model, labels, no_music,
+                                                                 qualified_cast):
     from lib.shot_contract import project_review_subject, shot_review_subject
     root, contract = shootable_project(tmp_path)
     del contract['shots'][0]['sound']
@@ -1384,13 +1423,16 @@ def test_historical_shootable_labels_keep_exact_original_coverage(tmp_path, prov
             row['before'] = 'Main action (one continuous beat): '
     pointer = ('/arguments/prompt' if provider == 'grok_cli' else
                '/params/sceneDescription' if model == 'smart-shot' else '/params/prompt')
-    original = request._compile_packet(retained, native_pointer=pointer)
+    original = request._compile_packet(retained, native_pointer=pointer, qualify_offscreen=qualified_cast)
+    assert ('speaks from off screen only' in original['prompt']) is qualified_cast
     prompt = original['prompt'] + (request.NO_MUSIC_DIRECTION if no_music else '')
     if provider == 'grok_cli':
         prompt = prompt.rstrip('\n')  # The native Grok seal retains this spelling.
     canonical = request._compile_historical_provider_prompt(root, 'entry', provider=provider,
         native={'model': model, 'body': {}})
-    assert request.historical_preparation_matches(prompt, original['coverage'], canonical)
+    emitted = not qualified_cast or labels == 'neutral'
+    assert request.historical_prompt_matches(prompt, canonical) is emitted
+    assert request.historical_preparation_matches(prompt, original['coverage'], canonical) is emitted
     assert not request.historical_preparation_matches(prompt + ' Changed direction.', original['coverage'], canonical)
     assert not request.historical_preparation_matches(
         prompt.replace(contract['shots'][0]['completed_end_state'], 'A different authored ending.'),
@@ -1402,7 +1444,7 @@ def test_historical_shootable_labels_keep_exact_original_coverage(tmp_path, prov
     shifted = copy.deepcopy(original['coverage'])
     shifted[-1]['start'] += 1
     assert not request.historical_preparation_matches(prompt, shifted, canonical)
-    if labels != 'neutral':
+    if labels != 'neutral' or not qualified_cast:
         assert not request.historical_preparation_matches(prompt, canonical['coverage'], canonical)
     # Original request text, source files and hashes are only read, never migrated.
     assert _tree(root) == before
@@ -1417,6 +1459,21 @@ def test_shootable_missing_name_fails_closed(tmp_path):
     write(root / 'artifacts/shot_contract.json', contract)
     with pytest.raises(ValueError, match='cast_names'):
         request.compile_prompt(root, 'entry')
+
+
+def test_retained_grok_prompt_can_fit_when_current_cast_qualifier_exceeds_limit(tmp_path):
+    from tools._grok_cli_media import GrokCLIContractError, MAX_MEDIA_PROMPT_CHARS
+    root, _ = shootable_project(tmp_path)
+    packet = request._historical_source_packet(root, 'entry', provider='grok_cli')
+    context = next(row for row in packet['occurrences'] if row['source_pointer'] == '/script/sections/0/text')
+    legacy = request._compile_packet(packet, native_pointer='/arguments/prompt', qualify_offscreen=False)
+    context['value'] += 'x' * (MAX_MEDIA_PROMPT_CHARS - len(legacy['prompt'].rstrip('\n')))
+    context['value_sha256'] = request.digest(context['value'])
+    legacy = request._compile_packet(packet, native_pointer='/arguments/prompt', qualify_offscreen=False)
+    with pytest.raises(GrokCLIContractError, match='limit'):
+        request._compile_provider_packet(packet, provider='grok_cli')
+    historical = request._compile_provider_packet(packet, provider='grok_cli', historical=True)
+    assert request.historical_preparation_matches(legacy['prompt'].rstrip('\n'), legacy['coverage'], historical)
 
 
 @pytest.mark.parametrize('field', ['camera', 'sound', 'cast_name'])
@@ -1844,8 +1901,10 @@ def test_h3_projection_uses_native_pins_and_preserves_literal_occurrences(tmp_pa
         native={'model': 'fal-h3-max-turbo', 'input_assets': assets, 'body': {}})
     assert request.historical_preparation_matches(prompt, compiled['coverage'], historical)
     generic = request._compile_packet(packet)
-    assert request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
     assert request._compile_provider_packet(packet, provider='openart_mcp', model='byte-plus-seedance-2-mini') == generic
+    assert not request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
+    legacy_generic = request._compile_packet(packet, qualify_offscreen=False)
+    assert request.historical_preparation_matches(legacy_generic['prompt'], legacy_generic['coverage'], historical)
 
 
 @pytest.mark.parametrize('pins', [[], ['first_frame'], ['first_frame', 'last_frame']])
@@ -1898,7 +1957,9 @@ def test_h3_internal_shots_render_timed_views_with_literal_coverage_and_dialogue
     historical = request._compile_historical_provider_prompt(root, 'entry', provider='openart_mcp',
         native={'model': 'fal-h3-max-turbo', 'input_assets': assets, 'body': {}})
     assert request.historical_preparation_matches(prompt, compiled['coverage'], historical)
-    assert request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
+    assert not request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
+    legacy_generic = request._compile_packet(packet, qualify_offscreen=False)
+    assert request.historical_preparation_matches(legacy_generic['prompt'], legacy_generic['coverage'], historical)
     assert _tree(root) == before
 
 
@@ -1976,13 +2037,14 @@ def test_h3_duplicate_reduction_keeps_all_other_projection_cases(tmp_path, diffe
     assert compiled['prompt'].count(shot['camera']) == (1 if different == 'missing_camera' else 2)
     assert len({(s['start'], s['end']) for s in compiled['coverage']}) == len(compiled['coverage'])
     if different == 'short':
-        assert hashlib.sha256(json.dumps([compiled['prompt'], compiled['coverage']], sort_keys=True).encode()).hexdigest() \
+        legacy = request._compile_h3_packet(packet, qualify_offscreen=False)
+        assert hashlib.sha256(json.dumps([legacy['prompt'], legacy['coverage']], sort_keys=True).encode()).hexdigest() \
             == 'fbdc5b88913bca067d88c8f5747a4e3da86ffaf986bc2c5ff64b7f5d5e8aaeab'
 
 
 @pytest.mark.parametrize('size', [6000, 6001])
 def test_h3_single_view_reduction_only_above_exact_connector_boundary(tmp_path, size):
-    root, _ = duplicate_h3_project(tmp_path, padding=size - 3557)
+    root, _ = duplicate_h3_project(tmp_path, padding=size - 3579)
     packet = request.build_static_source_packet(root, 'entry', provider='openart_mcp')
     compiled = request._compile_h3_packet(packet)
     removed = 977 + 247 + len('Action in this view: \nCamera: \n')
@@ -2170,16 +2232,22 @@ def test_h3_projects_only_explicit_no_music_and_replays_old_native_prompt(tmp_pa
         assert request.digest(compiled['prompt'][span['start']:span['end']]) == span['value_sha256']
     # Frozen H3 requests predate the dedicated field for authored no-music sound.
     old_prompt = compiled['prompt'].removesuffix('non_diegetic_music: N/A\n')
+    legacy_cast = request._compile_h3_packet(packet, qualify_offscreen=False)
+    legacy_cast_prompt = legacy_cast['prompt'].removesuffix('non_diegetic_music: N/A\n')
     historical = request._compile_historical_provider_prompt(root, 'entry', provider='openart_mcp',
         native={'model': 'fal-h3-max-turbo', 'body': {}})
     before = copy.deepcopy(historical)
-    assert request.historical_preparation_matches(old_prompt, compiled['coverage'], historical)
+    # There was no version with a qualified cast and the old no-music projection.
+    assert request.historical_preparation_matches(old_prompt, compiled['coverage'], historical) is (not no_music)
+    assert request.historical_preparation_matches(legacy_cast_prompt, legacy_cast['coverage'], historical)
+    assert request.historical_preparation_matches(legacy_cast['prompt'], legacy_cast['coverage'], historical)
+    assert not request.historical_preparation_matches(legacy_cast_prompt, compiled['coverage'], historical)
     assert request.historical_preparation_matches(compiled['prompt'], compiled['coverage'], historical)
     assert historical == before
     assert not request.historical_preparation_matches(old_prompt + ' Changed sound.\n', compiled['coverage'], historical)
     generic = request._compile_packet(packet)
     assert request._compile_provider_packet(packet, provider='openart_cli', model='fal-h3-max-turbo') == generic
-    assert request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
+    assert not request.historical_preparation_matches(generic['prompt'], generic['coverage'], historical)
 
 
 def test_h3_projection_preserves_no_music_default_and_rejects_missing_required_coverage(tmp_path):

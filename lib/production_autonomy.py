@@ -1468,14 +1468,74 @@ def derive_standing_upload_authority(project_dir, *, shot_id, provider, files, a
             'replayed': False, 'provider_calls': 0}
 
 
-def validate_standing_mcp_upload(root, authority, *, files, account, openart_project_id, _historical=False):
+def _refreshed_upload_start_review(root, binding, files, target_path):
+    """Project a later review of the exact retained starting image for receipt reuse."""
+    from lib import production_boards as boards
+    from lib.shot_contract import review_digest
+    source = binding.get('source_binding', {})
+    frame = source.get('frame_input', {})
+    if (binding.get('policy_fallback') or source.get('reference_mode') != 'frame_conditioned'
+            or frame.get('role') != 'start_frame'
+            or frame.get('path') != target_path
+            or not any(f['path'] == target_path and f['sha256'] == frame['sha256'] for f in files)
+            or not (root / boards.ARTIFACT).is_file()):
+        return None
+    asset_id = frame['asset_id']
+    earlier = frame['review_sha256']
+    refs = [i for i, ref in enumerate(source['references']) if ref['id'] == asset_id
+            and ref['role'] == 'start_frame' and ref['sha256'] == frame['sha256'] and ref['review_sha256'] == earlier]
+    if len(refs) != 1:
+        return None
+    pack = boards.load_board_pack(root)
+    observation = boards._observation(pack, asset_id, 'start_frame')
+    if (not observation or observation['review']['status'] != 'pass'
+            or boards.starting_image_blockers(root, binding['shot_id'])):
+        return None
+    current = observation['review']
+    current_digest = review_digest(current)
+    if (current['subject_sha256'] != frame['sha256'] or current['story_revision'] != source['story_revision']
+            or current_digest == earlier):
+        return None
+    if not any(row['asset_id'] == asset_id and 'start_frame' in row['roles']
+            and row['review']['status'] == 'pass' and row['review']['subject_sha256'] == frame['sha256']
+            and row['review']['story_revision'] == source['story_revision'] and review_digest(row['review']) == earlier
+            for row in pack['observations']):
+        return None
+    refreshed = copy.deepcopy(binding)
+    refreshed_source = refreshed['source_binding']
+    refreshed_source['frame_input']['review_sha256'] = current_digest
+    refreshed_source['references'][refs[0]]['review_sha256'] = current_digest
+    return refreshed
+
+
+def validate_standing_mcp_upload(root, authority, *, files, account, openart_project_id,
+                                 _historical=False, _recorded_start_path=None):
     binding = authority.get('derived_from_standing_run', {})
-    _, expected, _ = _standing_upload_material(Path(root).resolve(), shot_id=binding['shot_id'], provider='openart_mcp',
-        files=[r['path'] for r in files], account=binding['account'], openart_project_id=openart_project_id,
-        policy_fallback_call_id=(binding.get('policy_fallback') or {}).get('call_id'),
-        **({'_historical_binding': binding} if _historical else {}))
-    if authority != expected or account.get('uid_sha256') != authority['account_uid_sha256'] or files != authority['files']:
+    root = Path(root).resolve()
+    if account.get('uid_sha256') != authority['account_uid_sha256'] or files != authority['files']:
         raise StandingSetupRequired('current upload account/source/run authority differs')
+    kwargs = dict(shot_id=binding['shot_id'], provider='openart_mcp',
+        files=[r['path'] for r in files], account=binding['account'], openart_project_id=openart_project_id,
+        policy_fallback_call_id=(binding.get('policy_fallback') or {}).get('call_id'))
+    try:
+        _, expected, _ = _standing_upload_material(root, **kwargs,
+            **({'_historical_binding': binding} if _historical else {}))
+    except ValueError:
+        if not (_historical and _recorded_start_path):
+            raise
+        current = _refreshed_upload_start_review(root, binding, files, _recorded_start_path)
+        if current is None:
+            raise
+        _, expected, _ = _standing_upload_material(root, **kwargs, _historical_binding=current)
+    else:
+        if authority == expected:
+            return
+        # Fresh sends and retries still require the original exact authority.
+        current = (_refreshed_upload_start_review(root, binding, files, _recorded_start_path)
+                   if _recorded_start_path else None)
+    if current is not None and {**authority, 'derived_from_standing_run': current} == expected:
+        return
+    raise StandingSetupRequired('current upload account/source/run authority differs')
 
 
 # ---------------------------------------------------------------- evidence

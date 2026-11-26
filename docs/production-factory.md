@@ -688,11 +688,14 @@ repeat revalidates it without creating another registration or delivery cut.
 To open with a misleading excerpt and reveal the same event later, supply an
 `opening_excerpt` with `shot_id` and `end_seconds` on the existing first-cut
 compose or delivery call. The engine places the first part of that current
-clip at time zero and keeps its full placement in the planned order.
-The retained cut binds both placements to the same output hash and records the
-excerpt's source endpoint. Use a shorter interval than the full clip and choose
-it after examining the footage. Pass the choice to each comparison export that
-uses it. This is a local edit of one original.
+clip at time zero and plays the full clip later in the planned order by default.
+To skip the replayed portion, also supply `reveal_start_seconds` as an absolute
+timestamp in that same candidate. After rounding to milliseconds, the reveal
+must start at or after the opener's endpoint and leave visible footage through
+the end of the clip. A title card for the shot still appears before its planned
+placement. The retained cut binds both source intervals to the same output hash
+and preserves the source audio. Choose both endpoints after examining the footage
+and pass the choice to each comparison export that uses it.
 
 Use `cutaway` with `shot_id`, `insert_shot_id`, and `at_seconds` to place a
 current insert between the two portions of a continuous performance. Choose
