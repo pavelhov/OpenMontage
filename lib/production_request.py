@@ -2491,9 +2491,6 @@ def _duration_upper_bound(schema):
     return min(bounds) if bounds else None
 
 
-ACTION_TAIL_SECONDS = 0.5
-
-
 def recommend_action_duration(shot, *, branches, settings):
     """Find the shortest exact-route whole second for prospective shootable work.
 
@@ -2526,7 +2523,7 @@ def recommend_action_duration(shot, *, branches, settings):
                 or not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end):
             raise ValueError(f'shot {sid} has invalid dialogue timing')
         endings.append(end)
-    required = math.ceil(max(endings) + ACTION_TAIL_SECONDS)
+    required = math.ceil(max(endings))
     schemas = []
     for branch in branches:
         selected = [(branch['settings'].get(key), settings[key])
@@ -2547,8 +2544,8 @@ def recommend_action_duration(shot, *, branches, settings):
     duration = next((value for value in range(required, math.floor(max(bounds)) + 1)
                      if any(validator.is_valid(value) for validator in validators)), None)
     if duration is None:
-        raise ValueError(f'shot {sid} needs at least {required}s including 0.5s tail, beyond the selected native duration choices; '
-                         'split the beat and rebase each clip timing before generation within existing authority')
+        raise ValueError(f'shot {sid} needs at least {required}s for the authored beats, beyond the selected native duration choices. '
+                         'To generate, split the beat and rebase each clip timing within existing authority.')
     return duration
 
 

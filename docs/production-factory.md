@@ -247,6 +247,8 @@ actual CLI observation as `outcome["observation"]`.
 When omitted, the compiler binds action-window source hashes and dialogue text
 hashes/word counts from the exact plan. Intervals, rates and rationale remain
 authored estimates, and supplied conflicting bindings reject.
+Use `margin_seconds: 0` for new preparation timing. Include any intended hold in
+the authored beats.
 
 For native image returns, load the existing
 [`scripts/native_host_receipt.js`](../scripts/native_host_receipt.js) in the agent
@@ -537,8 +539,10 @@ use the registered `video_trimmer` with explicit retained intervals and reasons
 before final assembly. Native duration supplies footage; the authored finished events
 and observed completion determine screen time. Author useful action time and
 request the shortest currently supported native duration covering the full action,
-dialogue and recognition. Discover supported durations from the selected route;
-do not stretch action to fill its minimum or request an unsupported shorter clip.
+dialogue and recognition. Author any needed hold on the timed action track.
+The duration calculation rounds the last authored beat up to the next supported
+whole-second request. Discover supported durations from the selected route.
+Keep the action at its useful pace when the route sets a longer minimum.
 Keep completed action, consequential responses and enough recognition time;
 never remove a fixed head interval or
 blindly cut at the planned completion time. Retiming, where separately supported

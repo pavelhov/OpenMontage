@@ -479,6 +479,28 @@ def test_estimated_speech_decimal_boundary(package, pause, should_fit):
             request.validate_timing(timing, packet, root, request._body(native))
 
 
+def test_explicit_zero_margin_allows_dialogue_and_completion_at_native_end(package):
+    root, _, native, _, compiled, _ = package
+    packet = request.source_packet(root, 'entry')
+    timing = copy.deepcopy(compiled['timing'])
+    end = timing['duration_seconds']
+    packet['shot']['dialogue'][-1]['end_seconds'] = end
+    timing.update(margin_seconds=0, overlap_policy='reviewed_parallel')
+    completion = next(window for window in timing['action_windows']
+                      if window['source_pointer'].endswith('/completed_end_state'))
+    completion['end_seconds'] = end
+    body = request._body(native)
+
+    request.validate_timing(timing, packet, root, body)
+
+    timing['margin_seconds'] = 0.25
+    with pytest.raises(ValueError, match='action window exceeds native duration/margin'):
+        request.validate_timing(timing, packet, root, body)
+    completion['end_seconds'] = end - 0.25
+    with pytest.raises(ValueError, match='approved dialogue window exceeds native duration/margin'):
+        request.validate_timing(timing, packet, root, body)
+
+
 @pytest.mark.parametrize('field,value', [
     ('words_per_minute', 0), ('words_per_minute', -1),
     ('words_per_minute', float('nan')), ('words_per_minute', float('inf')),
