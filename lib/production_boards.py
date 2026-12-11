@@ -482,6 +482,38 @@ def _observation(pack, asset_id, role=None):
         and (role is None or role in o["roles"])), None)
 
 
+def _shared_frame_roles(specification, shot_id):
+    """Roles in this shot for a board used as an end and a start in different shots."""
+    pins = {}
+    for shot in specification["shots"]:
+        for row in shot["roles"]:
+            if row["role"] in {"start_frame", "end_frame"}:
+                roles = pins.setdefault(row["asset_id"], {"start_frame": set(), "end_frame": set()})
+                roles[row["role"]].add(shot["shot_id"])
+    return {asset_id: {role for role, shots in roles.items() if shot_id in shots}
+            for asset_id, roles in pins.items()
+            if roles["start_frame"] and roles["end_frame"]
+            and len(roles["start_frame"] | roles["end_frame"]) > 1}
+
+
+def _shared_frame_review_digest(root, pack, asset, role):
+    """Bind a shared pin to its latest valid observation in that role."""
+    from lib.shot_contract import CRITICAL_PREDICATES, review_digest
+
+    aid = asset["id"]
+    board = pack["board_bindings"].get(aid)
+    if (not board or board["sha256"] != asset.get("sha256") or not asset.get("path")
+            or _inside(root, board["path"]) != _inside(root, asset["path"])
+            or not _binding_current(root, pack, aid)):
+        raise ValueError("shared frame differs from exact current board bytes")
+    observation = _observation(pack, aid, role)
+    review = (observation or {}).get("review", {})
+    if (review.get("story_revision") != pack["story_revision"] or review.get("status") not in {"pass", "unknown"}
+            or any(p["status"] == "fail" and (p["name"] in CRITICAL_PREDICATES
+                   or p.get("severity", "critical") == "critical") for p in review["predicates"])):
+        raise ValueError(f"shared frame {aid} lacks a valid current {role} review")
+    return review_digest(review)
+
 
 # The producer judges the authored shot, not a universal full-body composition.
 # Explicit legacy node predicates and all retained observations remain intact.

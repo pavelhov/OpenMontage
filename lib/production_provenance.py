@@ -1016,13 +1016,19 @@ def _validate_mcp_attempt(project_dir, attempt_id, *, shot_id, story_revision, e
         # asset may use its original packet's bound outgoing media and review.
         frozen_assets = {a['id']: a for a in frozen_contract['assets']}
         current_assets = {a['id']: a for a in current_contract['assets']}
+        from lib import production_boards as boards
+        pack = boards.load_board_pack(root) if (root / boards.ARTIFACT).is_file() else None
+        shared_frames = boards._shared_frame_roles(pack['specification'], shot_id) if pack else {}
         for reference in packet['binding']['references']:
             original = frozen_assets[reference['id']]
             if original.get('upstream_source'):
                 continue
             current = current_assets.get(reference['id'], {})
+            review_sha = review_digest(current.get('review'))
+            if current and reference['role'] in shared_frames.get(reference['id'], ()):
+                review_sha = boards._shared_frame_review_digest(root, pack, current, reference['role'])
             require(current.get('sha256') == reference['sha256']
-                    and review_digest(current.get('review')) == reference['review_sha256'],
+                    and review_sha == reference['review_sha256'],
                     'current MCP static reference review/bytes changed')
         source = preparation._original_source_packet(root, shot_id, native=native,
             contract=frozen_contract, selected=historical_selected,

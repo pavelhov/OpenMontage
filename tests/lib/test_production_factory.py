@@ -3043,7 +3043,8 @@ def test_motion_reference_evidence_never_adds_factory_review_gate(neutral_packag
 
 
 def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None,
-                         public_layout=False, transitive=False, generated_identity=False):
+                         public_layout=False, transitive=False, generated_identity=False,
+                         shared_boundary=False):
     """Legacy incompatible synthetic activation, complete current board evidence."""
     from lib import production_boards as boards
     root, package, bind = neutral_package
@@ -3063,6 +3064,9 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
         ('s2', [{'asset_id': 'other', 'role': 'start_frame'}]),
         ('s3', [{'asset_id': 'third-start', 'role': 'start_frame'}, {'asset_id': 'third-end', 'role': 'end_frame'}]),
         ('s4', [{'asset_id': 'payoff', 'role': 'start_frame'}, {'asset_id': 'payoff', 'role': 'payoff_board'}])]]
+    if shared_boundary:
+        node_by_id['end']['role'] = 'start_frame'
+        spec['shots'][1]['roles'][0]['asset_id'] = 'end'
     template['assets'] = [{'id': n['slot_id'], 'role': n['role'], 'cast_ids': []} for n in spec['image_nodes']]
     if cast_bearing:
         identity = spec['references'][0]
@@ -3130,8 +3134,11 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
     for sid, value in kwargs['baselines'].items():
         mapping = next(s for s in spec['shots'] if s['shot_id'] == sid)
         aid = next(r['asset_id'] for r in mapping['roles'] if r['role'] == 'start_frame')
+        pins = {'image_path': {'$board': {'asset_id': aid}}}
+        if shared_boundary and sid == 's1':
+            pins['last_image_path'] = {'$board': {'asset_id': 'end'}}
         value['planned_request_template'] = execution.planned_request_template(
-            {'duration': value['projection']['shot']['duration_seconds'], 'image_path': {'$board': {'asset_id': aid}},
+            {'duration': value['projection']['shot']['duration_seconds'], **pins,
              **({'resolution': '720p', 'aspect_ratio': '9:16'} if public_layout else {})}, project_dir=root)
     pa.activate_standing_run(root, **kwargs)
     images.activate_standing_image_envelope(root)
@@ -3144,6 +3151,173 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
         shot['review'] = attestation(shot_review_subject(contract, shot['id']), SHOT_PREDICATES, revision='r1')
     write(root, 'artifacts/shot_contract.json', contract)
     return root
+
+
+@pytest.fixture
+def shared_frame_reviews(neutral_package, guided_observations, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as jobs, production_boards as boards
+
+    monkeypatch.setattr(mcp, '_ALLOW_FIXTURE_PRODUCTION', True)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, public_layout=True, shared_boundary=True)
+    pack = boards.load_board_pack(root)
+    binding = pack['board_bindings']['end']
+    source = str(root / binding['path'])
+    files = [str(root / pack['board_bindings']['start']['path']), source]
+    account = mcp.account_summary()
+    project_id = 'fixture-project'
+    original = request.source_packet(root, 's1', provider='openart_mcp', check_native_controls=False)
+    authority = pa.derive_standing_upload_authority(root, shot_id='s1', provider='openart_mcp',
+        files=files, account=account, openart_project_id=project_id)
+    upload = jobs.prepare_upload(root, files=files, openart_project_id=project_id,
+        billing_declaration={'upload_authorization_id': authority['upload_id']})
+    receipt = jobs.record_upload_receipt(root, upload_id=upload['upload_id'], result={'projectId': project_id,
+        'results': [{'fileId': name + '-file', 'status': 'SUCCESS', 'visualReference': {
+            'id': name + '-reference', 'type': 'image', 'label': name,
+            'url': f'https://fixture.invalid/{name}.png', 'imageUrl': f'https://fixture.invalid/{name}.png',
+            'thumbnailUrl': f'https://fixture.invalid/{name}.png', 'metadata': {}}}
+            for name in ('start', 'boundary')]})
+    return root, original, binding, account, project_id, receipt['references'][1]
+
+
+def refresh_shared_start(root):
+    from lib import production_boards as boards
+
+    pack = boards.load_board_pack(root)
+    review = copy.deepcopy(boards._observation(pack, 'end', 'start_frame')['review'])
+    review['review_id'] += '-for-next-shot'
+    boards.record_board_review(root, 'end', review, roles=['start_frame'], images=images)
+    return review
+
+
+def test_shared_end_upload_is_reused_after_review_as_next_start(shared_frame_reviews):
+    from lib import openart_mcp_jobs as jobs
+
+    root, _, binding, account, project_id, receipt = shared_frame_reviews
+    refresh_shared_start(root)
+    before = file_bytes(root)
+    asset = {'role': 'first_frame', 'source_path': str(root / binding['path']), 'source_sha256': binding['sha256']}
+    reused = jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+    assert reused['receipt_sha256'] == receipt['receipt_sha256']
+    assert len(list((root / 'openart_mcp/uploads').glob('*.json'))) == 1
+    assert file_bytes(root) == before
+
+
+def test_shared_end_and_start_reconstruct_with_separate_reviews(shared_frame_reviews):
+    root, original, _, _, _, _ = shared_frame_reviews
+    review = refresh_shared_start(root)
+    retained = original['binding']['references']
+    previous = next(row for row in retained if row['id'] == 'end')
+    assert previous['role'] == 'end_frame'
+    end = request._historical_source_packet(root, 's1', provider='openart_mcp',
+        check_native_controls=False, reference_bindings=retained)
+    assert end['binding']['references'] == retained
+    start = request.source_packet(root, 's2', provider='openart_mcp', check_native_controls=False)
+    following = next(row for row in start['binding']['references'] if row['id'] == 'end')
+    assert following['role'] == 'start_frame'
+    assert following['review_sha256'] == request.review_digest(review) != previous['review_sha256']
+
+
+def test_shared_frame_originals_are_both_delivery_candidates(shared_frame_reviews, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as jobs, production_boards as boards
+    from lib.production_draft import first_cut_candidates
+    from lib import production_provenance as provenance
+    from tests.integration.test_openart_first_pass_workflow import real_av_clip
+    from tests.lib.test_first_cut_historical_mcp import collect_fixture
+
+    monkeypatch.setattr(provenance, '_ALLOW_OPENART_FIXTURE_PROVENANCE', True)
+    root, _, binding, _, project_id, receipt = shared_frame_reviews
+    pack = boards.load_board_pack(root)
+    profile = mcp.load_profile('byte-plus-seedance-2-mini', 'image2video', require='supported')
+    media = real_av_clip(root / 'synthetic-original.mp4', seconds=5)
+    for index, sid in enumerate(('s1', 's2')):
+        if sid == 's2':
+            refresh_shared_start(root)
+        shot = execution.load_shot_contract(root)['shots'][index]
+        authored = request.compile_provider_prompt(root, sid, provider='openart_mcp')
+        aid = 'shared-original-' + sid
+        start = pack['board_bindings'][shot['frame_input']['asset_id']]
+        inputs = {'project_dir': str(root), 'governance': {'shot_id': sid}, 'prompt': authored['prompt'],
+            'duration': 5, 'resolution': '720p', 'aspect_ratio': '9:16', 'model': profile['model'],
+            'mode': profile['mode'], 'openart_project_id': project_id, 'image_path': str(root / start['path']),
+            'output_path': str(root / 'assets/video' / (aid + '.mp4')),
+            'compiled_request_id': aid, 'preparation_review_id': aid}
+        if sid == 's1':
+            inputs['last_image_path'] = str(root / binding['path'])
+        native = request.prep_builder('openart_mcp')(inputs, profile)
+        boundary_role = 'last_frame' if sid == 's1' else 'first_frame'
+        assert next(a for a in native['input_assets'] if a['role'] == boundary_role)['receipt_sha256'] == receipt['receipt_sha256']
+        timing = {'method': 'segmented_estimate', 'duration_seconds': 5, 'language': 'en', 'margin_seconds': .5,
+            'rationale': 'SYNTHETIC software fixture', 'overlap_policy': 'serial', 'overlap_rationale': 'Serial windows',
+            'segments': [], 'action_windows': [{'source_pointer': f'/shot_contract/shots/{index}/{key}',
+                'value_sha256': request.digest(shot[key]), 'start_seconds': start, 'end_seconds': end,
+                'rationale': 'SYNTHETIC action window'} for key, start, end in
+                [('dominant_action', .1, 3), ('completed_end_state', 3.1, 4.4)]]}
+        judgment = {'version': '1.0', 'reviewer': 'SYNTHETIC fixture reviewer', 'status': 'pass',
+            'evidence_kind': 'reviewed', 'predicates': [{'name': name, 'status': 'pass',
+                'severity': 'critical', 'evidence': 'SYNTHETIC fixture'} for name in sorted(request.PREDICATES)]}
+        request.prepare_compiled_request(inputs, native, profile, coverage=authored['coverage'],
+            timing=timing, review=judgment, persist=True)
+        scope = pa.derive_scope(root, inputs, provider='openart_mcp')
+        inputs['governance']['scope_id'] = scope['id']
+        jobs.prepare(root, attempt_id=aid, generation_inputs=inputs, authority_fn=execution.prepare_openart_mcp_handoff)
+        jobs.begin(root, aid, authority_fn=execution.prepare_openart_mcp_handoff)
+        jobs.receive(root, aid, outcome={'historyId': 'history-' + aid})
+        collect_fixture(root, jobs, aid, media, monkeypatch)
+    assert len(list((root / 'openart_mcp/uploads').glob('*.json'))) == 1
+    candidates = first_cut_candidates(root)[:2]
+    assert [row['status'] for row in candidates] == ['candidate', 'candidate'], candidates
+    for row in candidates:
+        proof = provenance.historical_source_provenance(root, row['attempt_id'], shot_id=row['shot_id'],
+            story_revision='r1', expected_output=row['output'])
+        assert proof['result']['status'] == 'generated'
+
+
+@pytest.mark.parametrize('change, error', [
+    ('bytes', 'bytes|changed|current'),
+    ('wrong_role', 'lacks exact original consumer declaration'),
+    ('other_role_review', 'retained source reference bytes/cast/review differ'),
+    ('revoked_review', 'lacks a valid current end_frame review'),
+    ('failed_end', 'lacks a valid current end_frame review'),
+    ('failed_start', 'lacks a valid current start_frame review'),
+])
+def test_shared_frame_replay_rejects_invalid_role_evidence(shared_frame_reviews, change, error):
+    from lib import production_boards as boards
+
+    root, original, binding, _, _, _ = shared_frame_reviews
+    review = refresh_shared_start(root)
+    retained = copy.deepcopy(original['binding']['references'])
+    boundary = next(row for row in retained if row['id'] == 'end')
+    if change == 'bytes':
+        path = root / binding['path']
+        path.write_bytes(path.read_bytes() + b'SYNTHETIC changed boundary bytes')
+    elif change == 'wrong_role':
+        boundary['role'] = 'start_frame'
+    elif change == 'other_role_review':
+        boundary['review_sha256'] = request.review_digest(review)
+    elif change == 'revoked_review':
+        pack = boards.load_board_pack(root)
+        for observation in pack['observations']:
+            if observation['asset_id'] == 'end' and 'end_frame' in observation['roles']:
+                observation['roles'].remove('end_frame')
+        boards._save(root, pack)
+    elif change == 'failed_end':
+        review.update(review_id='failed-end-pin', status='fail')
+        boards.record_board_review(root, 'end', review, roles=['end_frame'], images=images)
+        assert request.source_packet(root, 's2', provider='openart_mcp', check_native_controls=False)
+    else:
+        next_refs = request.source_packet(root, 's2', provider='openart_mcp',
+            check_native_controls=False)['binding']['references']
+        review.update(review_id='failed-start-pin', status='fail')
+        boards.record_board_review(root, 'end', review, roles=['start_frame'], images=images)
+        assert request._historical_source_packet(root, 's1', provider='openart_mcp',
+            check_native_controls=False, reference_bindings=retained)
+        with pytest.raises(ValueError, match=error):
+            request._historical_source_packet(root, 's2', provider='openart_mcp',
+                check_native_controls=False, reference_bindings=next_refs)
+        return
+    with pytest.raises(ValueError, match=error):
+        request._historical_source_packet(root, 's1', provider='openart_mcp',
+            check_native_controls=False, reference_bindings=retained)
 
 
 def test_same_start_bytes_reuse_recorded_upload_after_fresher_review(neutral_package, guided_observations, monkeypatch):

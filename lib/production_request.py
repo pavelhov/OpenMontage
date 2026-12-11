@@ -407,6 +407,7 @@ def _source_packet(project_dir, shot_id, *, provider, native, check_native_contr
             # its own current-byte and review binding above.
             if native_consumers is None:
                 pack = boards.load_board_pack(root)
+                shared_frames = boards._shared_frame_roles(pack['specification'], shot_id)
                 binding = pack.get('package_binding')
                 if binding:
                     from lib import production_images as images
@@ -422,7 +423,12 @@ def _source_packet(project_dir, shot_id, *, provider, native, check_native_contr
             if consumers and not (asset['role'] == 'payoff_board' and len(consumers) == 1 and consumers[0]['role'] == 'start_frame'):
                 consumer_reference = {key: value for key, value in reference.items() if key != 'time_seconds'}
                 for consumer in consumers:
-                    refs.append({**consumer_reference, 'role': consumer['role'],
+                    role = consumer['role']
+                    review_sha = reference['review_sha256']
+                    if role in shared_frames.get(asset['id'], ()):
+                        review_sha = boards._shared_frame_review_digest(root, pack, asset, role)
+                    refs.append({**consumer_reference, 'role': role,
+                                 'review_sha256': review_sha,
                                  **({'time_seconds': consumer['time_seconds']} if consumer['role'] == 'timed_keyframe' else {}),
                                  **({'native_required': True} if compact_source and consumer['role'] == 'end_frame' else {})})
             else:
@@ -2789,22 +2795,32 @@ def _replay_reference_projection(root, shot_id, scene_plan, references, retained
     if {row['id'] for row in retained} != set(original):
         raise ValueError('retained source reference IDs differ from canonical original')
     binding = scene_plan.get('metadata', {}).get('package')
-    consumers, compact = [], False
+    consumers, shared_frames, compact = [], {}, False
     if binding:
-        from lib import production_images as images
+        from lib import production_boards as boards, production_images as images
         package = json.loads(images._bound_file(root, binding, 'original production package').read_text())
         compact = package.get('authoring_form') == COMPACT_AUTHORING_FORM
         spec = _expand_compact_package(package)['boards'] if compact else package['boards']
         consumers = [role for shot in spec['shots'] if shot['shot_id'] == shot_id for role in shot['roles']]
+        shared_frames = boards._shared_frame_roles(spec, shot_id)
     assets = {asset['id']: asset for asset in contract['assets']}
+    pack, current_shared_frames = None, {}
     output = []
     for saved in retained:
-        base = original[saved['id']]
+        aid, role = saved['id'], saved['role']
+        base = original[aid]
+        declared = [entry for entry in consumers if entry['asset_id'] == aid and entry['role'] == role]
+        if (role != base['role'] or shared_frames.get(aid)) and not declared:
+            raise ValueError('retained native role lacks exact original consumer declaration')
+        if role in shared_frames.get(aid, ()):
+            if pack is None:
+                pack = boards.load_board_pack(root)
+                current_shared_frames = boards._shared_frame_roles(pack['specification'], shot_id)
+            if role not in current_shared_frames.get(aid, ()):
+                raise ValueError('shared frame lacks current consumer role declaration')
+            base = {**base, 'review_sha256': boards._shared_frame_review_digest(root, pack, assets[aid], role)}
         if any(saved.get(key) != base[key] for key in ('cast_ids', 'sha256', 'review_sha256')):
             raise ValueError('retained source reference bytes/cast/review differ')
-        declared = [role for role in consumers if role['asset_id'] == saved['id'] and role['role'] == saved['role']]
-        if saved['role'] != base['role'] and not declared:
-            raise ValueError('retained native role lacks exact original consumer declaration')
         row = {**base, 'role': saved['role']}
         if 'time_seconds' in saved:
             timestamp = saved['time_seconds']
