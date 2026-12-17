@@ -459,6 +459,12 @@ def first_cut_candidates(project_dir):
     for shot in contract['shots']:
         sid = shot['id']
         selection = selected.get(sid)
+        preferred = None
+        if (root / 'autonomous_takes').is_dir():
+            from lib.autonomous_take import selection as reviewed_take
+            preferred = reviewed_take(root, sid, [a for a in attempts if a.get('shot_id') == sid])
+            if preferred and selection and selection['attempt_id'] != preferred[0]:
+                selection = None
         row = None
         if isinstance(selection, dict) and selection.get('output'):
             try:
@@ -467,6 +473,8 @@ def first_cut_candidates(project_dir):
                 row = None
         own = sorted((a for a in attempts if a.get('shot_id') == sid and a.get('media_kind', 'motion') == 'motion'),
                      key=lambda a: _attempt_order(root, a), reverse=True)
+        if preferred:
+            own = [a for a in own if a['attempt_id'] == preferred[0]]
         states = []
         if row is None:
             for attempt in own:
@@ -483,6 +491,8 @@ def first_cut_candidates(project_dir):
                         row = _candidate(root, sid, attempt['attempt_id'], state['output'], revision, selected)
                     except errors as exc:
                         states[-1] = 'unplayable:' + str(exc)[:200]
+        if row and preferred and preferred[1]:
+            row['superseded'] = preferred[1]
         external = root / _SOURCES / (sid + '.json')
         if row is None and external.is_file():
             # A registered completion clip from another project fills only a
@@ -1103,6 +1113,7 @@ def compose_first_cut(project_dir, *, compose=None, export_profile=None, operati
         placed.append({'shot_id': row['shot_id'], 'attempt_id': row['attempt_id'], 'output': row['output'],
                        'master_start': round(start, 3), 'master_end': cursor,
                        'review': row['review'], 'findings': row['findings'],
+                       **({'superseded': row['superseded']} if 'superseded' in row else {}),
                        **_source_span(row),
                        **({'source_project': row['source_project']} if 'source_project' in row else {})})
     segments = sorted([*placed, *placed_cards], key=lambda item: item['master_start'])
@@ -1428,6 +1439,7 @@ def disclosure_clip_map(record):
     return [{'number': index, 'shot_id': clip['shot_id'], 'attempt_id': clip['attempt_id'],
              'output': clip['output'], 'master_start': clip['master_start'], 'master_end': clip['master_end'],
              **_source_span(clip),
+             **({'superseded': clip['superseded']} if 'superseded' in clip else {}),
              **({'source_project': clip['source_project']} if 'source_project' in clip else {})}
             for index, clip in enumerate(record['clips'], 1)]
 

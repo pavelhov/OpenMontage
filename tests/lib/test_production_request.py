@@ -1359,12 +1359,90 @@ def test_pixverse_keeps_shot_context_separate_from_native_speech(tmp_path):
     write(path, script)
 
     compiled = request.compile_provider_prompt(root, 'entry',
-                                               provider='openart_mcp', model='pixverseV6')
+                                               provider='openart_mcp', model='pixverseV6', mode='image2video')
+    assert compiled == request.compile_prompt(root, 'entry')
     prompt = compiled['prompt']
     assert f'Story context (do not speak or print): {context}' in prompt
     assert prompt.count('Help me.') == prompt.count('Bro, let go of the fork.') == 1
     assert '(off screen, voice only)' in prompt
     assert 'Sound: Dialogue and cutlery clatter SFX only; no background music.' in prompt
+
+
+def test_pixverse_long_image_prompt_keeps_exact_source_coverage(tmp_path, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as mcp_jobs
+    from lib.shot_contract import project_review_subject, shot_review_subject
+    from tests.lib.test_openart_mcp_native import observations
+
+    observations.__wrapped__(tmp_path, monkeypatch)
+    root, contract = shootable_project(tmp_path)
+    shot = contract['shots'][0]
+    repeated = 'The white plate stays upright on the table while the fork changes shape. ' * 18 + 'Keep one plate.'
+    unique = 'Only during the bend, keep the fork handle upright.'
+    shot['prop_body_invariants'] = [repeated]
+    shot['allowed_transformations'][0]['preserved_invariants'] = [repeated, unique]
+    shot['allowed_transformations'].append({'id': 'unbend', 'description': 'The fork straightens again.',
+                                            'preserved_invariants': [repeated]})
+    shot['internal_shots'] = [{'start_seconds': 0, 'action': shot['dominant_action'], 'camera': shot['camera']},
+                              {'start_seconds': 2.5, 'action': 'Cut to a close-up of the fork.'}]
+    contract['project_review']['subject_sha256'] = project_review_subject(contract)
+    for item in contract['shots']:
+        item['review']['subject_sha256'] = shot_review_subject(contract, item['id'])
+    write(root / 'artifacts/shot_contract.json', contract)
+    script_path = root / 'artifacts/script.json'
+    script = json.loads(script_path.read_text())
+    script['sections'][0]['text'] = repeated
+    write(script_path, script)
+
+    route = {'provider': 'openart_mcp', 'model': 'pixverseV6', 'mode': 'image2video'}
+    original = request.compile_provider_prompt(root, 'entry', **{**route, 'mode': 'text2video'})
+    authored = request.compile_provider_prompt(root, 'entry', **route)
+    assert len(authored['prompt']) <= 5000 < len(original['prompt'])
+    assert authored['prompt'].count(repeated) == 2  # global invariant and independent story context
+    assert authored['prompt'].count(shot['dominant_action']) == 2  # dominant action and first internal view
+    assert authored['prompt'].count('Help me.') == authored['prompt'].count('Bro, let go of the fork.') == 1
+    assert f'During this change keep: {unique}' in authored['prompt']
+    assert 'Internal shot 2 at 2.5s' in authored['prompt']
+    assert [span['occurrence_id'] for span in authored['coverage']] == [span['occurrence_id'] for span in original['coverage']]
+
+    start = next(asset for asset in contract['assets'] if asset['id'] == 'start')
+    image = str(root / start['path'])
+    # Use synthetic upload resolution, with the full retained native form and preparation checks.
+    monkeypatch.setattr(mcp_jobs, 'resolve_input_asset', lambda *args, **kwargs: {
+        'source_path': image, 'source_sha256': start['sha256'], 'receipt_sha256': 'a' * 64,
+        'upload_id': 'synthetic-start', 'visual_reference': {'type': 'image', 'id': 'synthetic-start',
+        'url': 'https://fixture.example.test/start.png', 'label': 'Fixture start'}})
+    inputs = {'project_dir': str(root), 'governance': {'scope_id': 'approved', 'shot_id': 'entry'},
+              'operation': 'image_to_video', 'model': route['model'], 'mode': route['mode'],
+              'prompt': authored['prompt'], 'image_path': image, 'output_path': str(root / 'clip.mp4'),
+              'native_params': {'duration': 8, 'resolution': '720p', 'generateAudio': True}}
+    profile = mcp.load_profile(route['model'], route['mode'], require='candidate')
+    build = request.prep_builder(route['provider'])
+    with pytest.raises(mcp.OpenArtMCPError, match='maxLength'):
+        build({**inputs, 'prompt': original['prompt']}, profile)
+    native = build(inputs, profile)
+    assert all(native['body']['params'][key] == value for key, value in inputs['native_params'].items())
+    timing = {'method': 'segmented_estimate', 'duration_seconds': 8, 'language': 'en', 'margin_seconds': .05,
+        'rationale': 'Synthetic fixture', 'overlap_policy': 'serial', 'overlap_rationale': 'Synthetic fixture',
+        'segments': [{'dialogue_index': i, 'language': 'en', 'words_per_minute': 300, 'pause_seconds': 0,
+                      'rationale': 'Synthetic fixture'} for i in range(len(shot['dialogue']))],
+        'action_windows': [{'source_pointer': '/shot_contract/shots/0/' + key,
+                            'start_seconds': start, 'end_seconds': end, 'rationale': 'Synthetic fixture'}
+                           for key, start, end in [('dominant_action', 4.5, 6), ('completed_end_state', 6, 7.9)]]}
+    compiled = request.prepare_compiled_request(inputs, native, profile, coverage=authored['coverage'], timing=timing)
+    canonical = request._compile_historical_provider_prompt(root, 'entry', provider=route['provider'], native=native)
+    assert request.historical_preparation_matches(authored['prompt'], compiled['coverage'], canonical)
+    assert request.historical_preparation_matches(original['prompt'], original['coverage'], canonical)
+
+    packet = request._historical_source_packet(root, 'entry', provider=route['provider'], native=native)
+    request._validate_compiled(compiled, inputs, native, profile, packet, historical=True)
+    forged = copy.deepcopy(compiled['coverage'])
+    context = next(span for span in forged if span['source_pointer'] == '/script/sections/0/text')
+    alias = next(span for span in forged if span['source_pointer'].endswith('/allowed_transformations/0/preserved_invariants/0'))
+    alias.update(start=context['start'], end=context['end'])  # same literal, wrong source occurrence
+    with pytest.raises(ValueError, match='PixVerse shared literal coverage'):
+        request.prepare_compiled_request(inputs, native, profile, coverage=forged, timing=timing)
+    with pytest.raises(ValueError, match='PixVerse shared literal coverage'):
+        request._validate_compiled({**compiled, 'coverage': forged}, inputs, native, profile, packet, historical=True)
 
 
 def test_shootable_cast_qualifier_does_not_apply_to_a_speaker_with_both_sources(tmp_path):

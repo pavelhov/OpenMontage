@@ -104,12 +104,17 @@ def test_partial_before_uncertain_cli_collection_keeps_known_job_priority(
     monkeypatch.setattr(execution, '_state', lambda *args: {'status': state})
     monkeypatch.setattr(jobs, 'resume_original', lambda *args: {'request_sha256': 'a' * 64,
         'next_action': {'action': 'poll_original', 'attempt_id': original['attempt_id']}})
+    retained = {'attempt_id': original['attempt_id'], 'frozen_sha256': 'b' * 64}
+    monkeypatch.setattr(jobs, '_load', lambda directory, aid: retained)
     monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: [
         {'shot_id': 'SYNTHETIC-playable-sibling', 'status': 'candidate'}])
     monkeypatch.setattr(draft, 'latest_first_cut', lambda _: None)
     before = file_bytes(root)
     action = execution.next_production_action(root)
     assert action['kind'] == expected
+    if provider == 'openart_mcp':
+        assert action['binding']['state_sha256'] == execution._digest(retained)
+        assert action['binding']['frozen_sha256'] == retained['frozen_sha256']
     assert file_bytes(root) == before
     if provider == 'grok_cli':
         assert action['subject'] == original['attempt_id']

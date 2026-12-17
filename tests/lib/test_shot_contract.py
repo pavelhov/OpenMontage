@@ -315,6 +315,42 @@ def test_factory_wording_warning_does_not_relax_factual_checks(
     assert any(error_contains in error for error in result["errors"]), result
 
 
+@pytest.mark.parametrize("factory,named,source,eligible", [
+    (True, True, "offscreen", True),
+    (True, False, "offscreen", False),
+    (True, True, "visible", False),
+    (False, True, "offscreen", False),
+])
+def test_shootable_factory_admits_named_offscreen_voice_without_visual_cast(
+    package, monkeypatch, factory, named, source, eligible,
+):
+    from lib import shot_contract
+    monkeypatch.setattr(shot_contract, "factory_project", lambda root: factory)
+    contract, _ = package
+    contract.update(planning_mode="shot_local_v1", prompt_compiler="shootable_v1",
+                    cast_names={"patient": "Patient"})
+    if named:
+        contract["cast_names"]["narrator"] = "Narrator"
+    shot = contract["shots"][0]
+    shot["dialogue"] = [{
+        "speaker_id": "narrator", "source": source, "text": "The patient entered.",
+        "start_seconds": 0.5, "end_seconds": 2,
+    }]
+    if source == "visible":
+        shot["required_visible_speakers"] = ["narrator"]
+    local_reviews(contract)
+    before = copy.deepcopy(contract)
+
+    result = check(package)
+
+    assert result["eligible"] is eligible, result
+    if not eligible:
+        assert "shots.entry.dialogue: undeclared speaker" in result["errors"]
+    if source == "visible":
+        assert "shots.entry.required_visible_speakers: speaker missing from cast_ids" in result["errors"]
+    assert contract == before
+
+
 def test_upstream_must_precede_dependent_shot(package):
     selected = dependency(package)
     package[0]["shots"].reverse()

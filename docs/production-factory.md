@@ -5,6 +5,24 @@ authorized standing setup. It reuses the existing OpenMontage project, records,
 producer and delivery owners. It does not replace pipeline manifests for other
 projects. Generic pipelines keep their own stage, review, approval and route rules.
 
+## Offline inspection
+
+Use `lib.production_execution.preview_offline_step(project_dir)` for a local
+read-only rehearsal. It reports a category, kind and SHA-256 of the next
+action and never exposes the actual action, payload, host envelope or receipt.
+It does not reserve, begin, download or dispatch. Its output is deliberately
+invalid as input to `complete_action`. A mechanical step in `advance` may consume
+an original begin or perform a transfer. Keep both mutation methods outside
+the rehearsal. Any later live route still needs its own admission and account
+checks before the actual invocation, including separate transfer controls.
+
+On restart with an unanswered native image, retain its exact receive action.
+When no motion is active or the CLI startup is uncertain, that receive comes
+before automatically preparing another board. Ready independent motion still
+proceeds. During a confirmed pending OpenArt poll, independent board preparation
+may overlap. A later reply belongs to its original call ID even if the current
+step has changed. Never re-issue a consumed envelope to regain its response.
+
 ## Contract
 
 The producer writes one complete plan, prepares its declared images, requests one
@@ -179,13 +197,19 @@ governed path layout and use the existing `image_upload_id`/`end_image_upload_id
 selectors. Only the native control projection converts them into ordered
 first/last frame rows. Historical frozen requests remain unchanged.
 
+An authenticated OpenArt MCP standing setup can set `max_batches: null` for
+approved source transfers without an episode-wide batch cap. Each transfer
+still binds the current approved source bytes, roles, account and Project.
+Count and retain all invocations. Positive batch caps in retained setups
+continue to apply.
+
 For an actual source-upload HTTP send failure or the exact retained connector
 `Transport closed` error, `jobs.retry_upload_after_transport_error`
 accepts the retained upload ID and `observed_error={'path': ..., 'sha256': ...}`
-binding the saved full host response. It reserves an extra source-transfer
-invocation against remaining standing `max_batches` before returning the same
-snapshot paths and Project envelope. Invoke that returned envelope once, then
-record the actual result with the same upload ID. At most three total transfer
+binding the saved full host response. It reserves another invocation of the
+same source snapshot and Project envelope, checking any finite batch cap.
+Invoke that returned envelope once, then record the actual result with the
+same upload ID. At most three total transfer
 invocations are permitted: a third requires a separately retained full failure
 response from the second invocation, matching the same frozen envelope. Both error
 bindings remain in the existing retry record and all invocations count. Earlier outcomes stay
@@ -215,8 +239,9 @@ JSON results; do not create a separate runner or retype the native request.
 Before invoking an upload, inspect its retained original observation/receipt.
 Recover a completed or interrupted transfer through the existing upload owner;
 never rerun a saved upload envelope merely because a later save/completion failed.
-Surface an actual returned error immediately. Only the evidenced transport retry
-above may authorize another transfer within remaining allowance.
+Surface an actual returned error immediately. Follow the evidenced transport
+retry for the same approved file, subject to the effective setup and the
+same-envelope invocation limit.
 
 Studio's `complete_action` already advances a registered dispatch to its next host
 action. For that dispatch, standalone `lib.production_execution.complete_action`
@@ -442,8 +467,21 @@ one original video per clip, then assembly and factual issue disclosure.
 
 ## Original jobs and delivery
 
+One narrow exception permits a separate take on a new `autonomous-*`
+standing run for `thisaccountisawarcrime` with bound `supplemental_take_v1`.
+`lib.autonomous_take.begin` requires a verified collected original, an unsuccessful
+edit, two independent failing story reviews bound to that attempt and byte hash,
+and a fresh matching included OpenArt quote. Under the project lock it debits
+the separate episode fix allowance (at most 100 quoted credits) and consumes
+one claim per shot. Only the claiming call can begin a new single-output scope
+with the same native request. Interrupted claims never authorize another begin.
+Recover each job separately. Both count. Only a passing review of the new
+bytes selects the take for composition, with the superseded original and
+failing reviews in the disclosure. Existing runs and ordinary factory limits
+are unchanged.
+
 After interruption, inspect and recover the original job using its retained request,
-receipt and count. Unknown, failed or terminal jobs never authorize a replacement.
+receipt and count. Job status alone never authorizes a replacement.
 Do not resubmit an uncertain envelope. The existing `advance` / `complete_action`
 loop returns the applicable same-job recovery action, including
 `poll_openart_original`, `download_openart_original`, `collect_grok_original` or

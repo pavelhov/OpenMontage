@@ -415,3 +415,55 @@ def test_corrected_changed_bytes_need_their_own_current_hash_observation(neutral
     assert not boards.starting_image_blockers(root, 's1')
     assert images.image_usage(root)['total'] == 4
     assert execution._attempts(root) == []
+
+
+def test_opted_in_end_frame_correction_before_motion(neutral_package, monkeypatch):
+    from tests.lib import test_production_factory as fixtures
+    original = fixtures.creator_fixture
+
+    def with_frames(root, name, value):
+        if name == 'command-boards':
+            value = dict(value, image_start_review='current_frames_v1')
+        return original(root, name, value)
+
+    monkeypatch.setattr(fixtures, 'creator_fixture', with_frames)
+    root = factory(neutral_package)
+    step = to_start_review(root)
+    step = execution.complete_action(root, step['action'], outcome={'board_reviews': [review_outcome(root)]})
+    step = execution.complete_action(root, step['action'], outcome={'host_receipt': receipt(root, step)})
+    start, end = step['action']['inputs']['start_image_reviews']
+    assert not start['blockers'] and end['blockers'] and end['roles'] == ['end_frame']
+    failed = review_outcome(root, asset_id='end', failed=True, suffix='end')
+    failed['roles'] = end['roles']
+    original_end = boards.load_board_pack(root)['board_bindings']['end']
+    step = execution.complete_action(root, step['action'], outcome={
+        'board_reviews': [failed], 'image_correction': {'asset_id': 'end', 'prompt': 'SYNTHETIC fix milestone'}})
+    assert step['action']['kind'] == 'receive_native_image'
+    assert step['host_envelope']['call_id'] != original_end['call_id']
+    step = execution.complete_action(root, step['action'], outcome={'host_receipt': receipt(root, step)})
+    assert step['action']['inputs']['start_image_reviews'][1]['blockers']
+    assert (root / original_end['path']).is_file()
+    assert not execution._attempts(root)
+
+
+def test_payoff_board_start_correction_binds_designated_frame_review(neutral_package):
+    spec = neutral_package[1]['boards']
+    next(n for n in spec['image_nodes'] if n['slot_id'] == 'start')['role'] = 'payoff_board'
+    assets = spec['motion_binding']['contract_template']['assets']
+    next(a for a in assets if a['id'] == 'start')['role'] = 'payoff_board'
+    root = factory(neutral_package)
+    step = to_start_review(root)
+    pack = boards.load_board_pack(root)
+    assert 'end' not in pack['board_bindings']
+    mechanical = boards._observation(pack, 'start', 'payoff_board')
+    assert mechanical['origin'] == 'mechanical_image_import'
+    assert 'start_frame' in mechanical['roles']
+    failed = review_outcome(root, failed=True)
+    result = execution.complete_action(root, step['action'], outcome={
+        'board_reviews': [failed],
+        'image_correction': {'asset_id': 'start', 'prompt': 'SYNTHETIC correct opening prop'}})
+    assert result['action']['kind'] == 'receive_native_image', result
+    pack = boards.load_board_pack(root)
+    intent = pack['image_packets']['start']['board_correction_intent']
+    assert intent['review_sha256'] == boards._digest(failed['review'])
+    assert boards._observation(pack, 'start', 'payoff_board') == mechanical

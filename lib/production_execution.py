@@ -876,6 +876,14 @@ def active_openart_dispatch(inputs):
     return active
 
 
+def _replacement_only(root):
+    """A retained replacement inventory never confers upload or motion authority."""
+    from lib.prior_image_usage import PIN, RECORD, REVIEW
+    return ((root / REVIEW).exists() or (root / REVIEW).is_symlink()
+            or (root / PIN).exists() or (root / PIN).is_symlink()
+            or ((root / RECORD).exists() and bool(_read(root / RECORD).get('replacement_slots'))))
+
+
 def preflight(tool, inputs, *, _local_continuation=None):
     """Perform the same factual checks used by dispatch, without writing or calling."""
     if _local_continuation is None and isinstance(inputs.get('governance'), dict) and 'continue_local_attempt_id' in inputs['governance']:
@@ -923,6 +931,11 @@ def preflight(tool, inputs, *, _local_continuation=None):
     if kind is None:
         return {'governed': False, 'label': 'ungoverned_diagnostic'}
     root = discover_project(inputs)
+    replacement = root is not None and kind != 'local_render' and _replacement_only(root)
+    if replacement:
+        from lib.prior_image_usage import replacement_motion_blocked
+        if kind != 'motion' or not mcp or replacement_motion_blocked(root):
+            _fail('Storyboard replacement scope excludes provider dispatch')
     if root is None:
         return {'governed': False, 'label': 'ungoverned_legacy'}
     marker = _read(root / 'project.json')
@@ -974,6 +987,8 @@ def preflight(tool, inputs, *, _local_continuation=None):
     scope = matches[0]
     if 'derived_from_policy' in scope and not isinstance(scope['derived_from_policy'], dict):
         _fail('malformed derived_from_policy')
+    if replacement and 'derived_from_policy' not in scope:
+        _fail('Reviewed storyboard motion requires standing policy scope')
     if spicy and 'derived_from_policy' not in scope:
         _fail('Spicy requires its canonical derived policy scope and cumulative attempt caps')
     if scope.get('status') != 'approved' or not scope.get('approved_by'):
@@ -1089,7 +1104,9 @@ def preflight(tool, inputs, *, _local_continuation=None):
     if scope.get('replaces_attempt_ids'):
         _fail('repair scopes are retired; each planned clip has one original request')
     if kind == 'motion' and previous:
-        _fail('the shot already has its one original request; it is never resubmitted')
+        from lib.autonomous_take import permits
+        if not permits(root, shot_id, provider, inputs=inputs, previous=previous):
+            _fail('the shot already has its one original request; it is never resubmitted')
     from lib import episode_production_controls as episode_controls
     try:
         controls = episode_controls.effective_controls(root) if kind == 'motion' else None
@@ -3402,7 +3419,38 @@ def next_production_action(project_dir):
         return _next_production_action(project_dir)
 
 
-def _next_production_action(project_dir):
+def preview_offline_step(project_dir):
+    """Describe the current step without exposing a consumable factory action.
+
+    Never advance even a 'mechanical' step here. It can consume a one-shot
+    begin, contact an adapter or transfer media. Omit bindings, host arguments,
+    retained replies and subject IDs from the read-only coordinator handoff.
+    """
+    action = next_production_action(project_dir)
+    kind = action['kind']
+    if kind in {'begin_native_image', 'prepare_motion', 'begin_openart_original'}:
+        category = 'generation_boundary'
+    elif kind in {'receive_native_image', 'receive_openart_original', 'poll_openart_original',
+                  'download_openart_original', 'collect_grok_original', 'collect_spicy_original',
+                  'collect_openart_original'}:
+        category = 'same_original_only'
+    elif kind in {'restore_derived_views', 'prepare_board_image', 'promote_imported_board',
+                  'bind_upstream_frame', 'compose_cut', 'cut_saved', 'complete'}:
+        category = 'local'
+    else:
+        category = 'blocked'
+    return {'status': 'offline_only', 'kind': kind, 'category': category,
+            'action_sha256': action['action_id'], 'provider_calls': 0}
+
+
+def preview_board_action(project_dir):
+    """Inspect outstanding board work only. Never advance or authorize a host call."""
+    from lib.production_autonomy import status_reuse
+    with status_reuse():
+        return _next_production_action(project_dir, boards_only=True)
+
+
+def _next_production_action(project_dir, *, boards_only=False):
     """One typed projection of existing canonical state; zero writes or host calls."""
     from lib import production_images as images, production_boards as boards
     from lib.shot_contract import project_review_subject, shot_review_subject, required_asset_ids
@@ -3411,6 +3459,7 @@ def _next_production_action(project_dir):
         return _production_action(root, kind, subject=subject, binding=binding, **kwargs)
     pack = boards.load_board_pack(root) if (root / boards.ARTIFACT).exists() else None
     board_action = None
+    pending_image_receive = None
     board_actions = {}
     motion_action = None
     ready_original_action = None
@@ -3482,13 +3531,24 @@ def _next_production_action(project_dir):
             if original_action['inputs'].get('action') == 'blocked_original_host_reply_unavailable':
                 recoverable_originals.append(original_action)
                 continue
+            # A correction retains its original receive action even when the
+            # run command changes. Do not skip ahead to a new image envelope.
+            if (call['state'] == 'submitted' and not call.get('host_receipt')
+                    and not (pack and boards._correction_pending(pack, call['slot_id']))):
+                # Its one envelope already went to its owner. An exact receipt
+                # can still complete this action while other shots progress.
+                pending_image_receive = pending_image_receive or original_action
+                continue
             if pack:
                 board_actions.setdefault(call['slot_id'], original_action)
             board_action = board_action or original_action
     if pack:
         # Historical runs keep mechanical readiness. Future opted-in starts
         # additionally follow their real review and scoped correction boundary.
-        counted_slots = {row['slot_id'] for row in images.image_usage(root)['occurrences'] if row['counted']}
+        counted_slots = {row['slot_id'] for row in images.image_usage(root)['occurrences'] if row['counted']
+                         and not (row.get('route') == 'prior_image_usage'
+                                  and row.get('state') == 'historical_output'
+                                  and row.get('replacement_eligible') is True)}
         ready_images = [slot for slot in boards.board_schedule(root, images=images)['ready_images']
                         if slot not in counted_slots or (boards._correction_pending(pack, slot)
                             and not any(call['slot_id'] == slot and call['state'] != 'never_submitted'
@@ -3500,6 +3560,11 @@ def _next_production_action(project_dir):
                  'source_bindings': copy.deepcopy(pack['board_bindings'])}, inputs={'slot_id': slot}))
         if ready_images and board_action is None:
             board_action = board_actions[ready_images[0]]
+    from lib.prior_image_usage import replacement_motion_blocked
+    if boards_only or replacement_motion_blocked(root):
+        return (board_action or pending_image_receive or next(iter(recoverable_originals), None)
+                or action('blocked', 'storyboard_review', {},
+                          reason='No available board action. Inspect prerequisites and the actual sheet before motion.'))
     selected = load_selected_attempts(root)
     attempted_shots = set()
     for request in _attempts(root):
@@ -3552,11 +3617,21 @@ def _next_production_action(project_dir):
                     uncertain_cli_actions.add(candidate['action_id'])
                 remember_motion(candidate)
             continue
+    # On interrupted advance, return the outstanding image's exact receive
+    # action before automatically reserving another board. A confirmed MCP
+    # poll can still overlap independent board work, as can explicitly
+    # reserved images. Ready motion retains its priority below.
+    if (pending_image_receive is not None and board_action is not None
+            and board_action['kind'] == 'prepare_board_image'
+            and (motion_action is None or motion_action['action_id'] in uncertain_cli_actions)):
+        board_action = pending_image_receive
     if not contract_path.exists():
         if motion_action is not None:
             return motion_action
         if board_action is not None:
             return board_action
+        if pending_image_receive is not None:
+            return pending_image_receive
         if recoverable_originals:
             # Without planning nothing can be delivered; disclose the retained
             # original's exact ID/count instead of a generic planning block.
@@ -3665,6 +3740,8 @@ def _next_production_action(project_dir):
         return board_action
     if motion_action is not None:
         return motion_action
+    if pending_image_receive is not None:
+        return pending_image_receive
     # Declared images whose one original is consumed (failed/uncertain with no
     # bytes) can leave zero submittable clips; that closes out incomplete.
     consumed_images = any(row['counted'] for row in images.image_usage(root)['occurrences'])
@@ -3859,7 +3936,7 @@ def draft_motion_preparation(project_dir, action, *, output_path=None, compiled_
                     connector.validate_image_source_dimensions(_inside(asset['source_path'], root),
                         model=profile['model'], mode=profile['mode'])
     authored = compile_provider_prompt(root, sid, provider=provider,
-        **({'model': inputs.get('model'), 'input_assets': prompt_assets,
+        **({'model': inputs.get('model'), 'mode': inputs.get('mode'), 'input_assets': prompt_assets,
             'openart_project_id': inputs.get('openart_project_id',
                 autonomy._provider_spec(policy, provider).get('project_id'))} if provider == 'openart_mcp' else {}))
     inputs.update(project_dir=str(root), governance={'shot_id': sid}, prompt=authored['prompt'])
@@ -4027,7 +4104,7 @@ def complete_action(project_dir, action, *, outcome):
                 _fail('starting-image reviews require unique applicable assets')
             for row in reviews:
                 if (not isinstance(row, dict) or set(row) != {'asset_id', 'review', 'roles'}
-                        or row['asset_id'] not in allowed or row['roles'] != ['start_frame']):
+                        or row['asset_id'] not in allowed or row['roles'] != allowed[row['asset_id']]['roles']):
                     _fail('starting-image review lies outside the current shot')
                 boards.record_board_review(root, row['asset_id'], row['review'], roles=row['roles'], images=images)
             if 'image_correction' in outcome:

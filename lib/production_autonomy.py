@@ -439,7 +439,7 @@ IMAGE_POLICY_FALLBACK = 'image_policy_fallback'
 IMAGE_START_REVIEW = 'image_start_review'
 
 
-def standing_image_start_review(root):
+def standing_image_start_review(root, *, include_end=False):
     """Future opt-in from the exact creator-bound command; never mutable defaults."""
     path = Path(root) / POLICY_ARTIFACT
     if not path.exists():
@@ -450,7 +450,7 @@ def standing_image_start_review(root):
         return False
     try:
         command = _bound_document(root, basis['run_command'], 'run command')
-        if command.get(IMAGE_START_REVIEW) != 'current_bytes_v1':
+        if command.get(IMAGE_START_REVIEW) not in (('current_frames_v1',) if include_end else ('current_bytes_v1', 'current_frames_v1')):
             return False
         _bound_authorization(root, command, basis.get('identity_id'))
         return True
@@ -504,6 +504,16 @@ def _validate_standing_source_role(source, transfer, provider):
             + '; permitted roles: ' + ', '.join(transfer['roles']))
 
 
+def _standing_source_batch_limit(term):
+    if 'max_batches' in term:
+        limit = term['max_batches']
+        if type(limit) is int and limit > 0:
+            return limit
+        if limit is None and term.get('provider') == 'openart_mcp':
+            return None
+    raise StandingSetupRequired('source transfer max_batches must be positive or explicitly null for OpenArt MCP')
+
+
 def _validate_standing_basis_impl(root, policy, baselines, *, check_first_pass_capacity=True):
     """Validate declared actual message provenance and containment, never invent it."""
     basis = policy.get('activation_basis', {})
@@ -521,7 +531,7 @@ def _validate_standing_basis_impl(root, policy, baselines, *, check_first_pass_c
     if (not isinstance(command, dict) or set(command) - {IMAGE_POLICY_FALLBACK, IMAGE_START_REVIEW} != {'version', 'identity_id', 'project_id',
             'story_revision', 'command', 'standing_setup_sha256', 'authorization'}
             or IMAGE_POLICY_FALLBACK in command and not _image_policy_fallback_term(command[IMAGE_POLICY_FALLBACK])
-            or IMAGE_START_REVIEW in command and command[IMAGE_START_REVIEW] != 'current_bytes_v1'
+            or IMAGE_START_REVIEW in command and command[IMAGE_START_REVIEW] not in ('current_bytes_v1', 'current_frames_v1')
             or command.get('version') != '1.0' or command.get('identity_id') != identity
             or command.get('command') != 'make_video'
             or command.get('standing_setup_sha256') != basis['standing_setup']['sha256']
@@ -570,8 +580,9 @@ def _validate_standing_basis_impl(root, policy, baselines, *, check_first_pass_c
         term = routes[0]
         if (not isinstance(term.get('roles'), list) or type(term.get('generated_board_sources')) is not bool
                 or any(type(term.get(key)) is not int or term[key] < 1
-                       for key in ('max_files', 'max_file_bytes', 'max_batch_bytes', 'max_batches'))):
+                       for key in ('max_files', 'max_file_bytes', 'max_batch_bytes'))):
             raise StandingSetupRequired('source transfer needs roles and positive file/batch limits')
+        _standing_source_batch_limit(term)
         for baseline in baselines.values():
             if check_first_pass_capacity:
                 from lib import production_execution as execution
@@ -611,7 +622,11 @@ def _validate_standing_basis_impl(root, policy, baselines, *, check_first_pass_c
                         raise StandingSetupRequired('original source hash outside setup permission')
                     _validate_generated_board_source(root, asset, expected=asset)
     from lib import production_boards as boards, production_images as images
-    if (Path(root) / boards.ARTIFACT).exists() and boards.load_board_pack(root)['specification']['image_nodes']:
+    # Only locally generated slots need native image authority. Outgoing
+    # frames are sampled from selected originals and have no preboard packet.
+    if (Path(root) / boards.ARTIFACT).exists() and any(
+            'upstream_source' not in node
+            for node in boards.load_board_pack(root)['specification']['image_nodes']):
         images._standing_image_definition(root, policy,
             check_first_pass_capacity=check_first_pass_capacity)
     return setup, command
@@ -1036,9 +1051,10 @@ def _standing_allowance_changes(previous, candidate, *, source_only=False, shot_
     for old, new in zip(old_terms, new_terms):
         if not isinstance(old, dict) or not isinstance(new, dict):
             raise StandingSetupRequired('source batch amendment requires exact transport terms')
-        old_limit, new_limit = old.get('max_batches'), new.get('max_batches')
-        if type(old_limit) is not int or type(new_limit) is not int or new_limit < old_limit or new_limit < 1:
-            raise StandingSetupRequired('source batch amendment requires positive nondecreasing max_batches')
+        old_limit = _standing_source_batch_limit(old)
+        new_limit = _standing_source_batch_limit(new)
+        if new_limit is not None and (old_limit is None or new_limit < old_limit):
+            raise StandingSetupRequired('source batch amendment requires nondecreasing max_batches')
         if new_limit != old_limit:
             changes.append({'provider': old['provider'], 'account': old['account'],
                 'before': old_limit, 'after': new_limit})
@@ -1266,7 +1282,8 @@ def _validate_standing_transfer(root, policy, inputs, provider, *, exclude_scope
                 lambda role, path: bound.append(path) or str(path))
             if bound:
                 prior.append(attempt)
-    if actual and len(prior) >= term['max_batches']:
+    limit = _standing_source_batch_limit(term)
+    if actual and limit is not None and len(prior) >= limit:
         raise StandingSetupRequired('retained source transfer batch allowance exhausted')
 
 
@@ -1442,6 +1459,12 @@ def _standing_upload_batch_count(root, provider):
     return count
 
 
+def _standing_upload_batch_limit_exhausted(root, term):
+    limit = _standing_source_batch_limit(term)
+    count = _standing_upload_batch_count(root, term['provider'])
+    return limit is not None and count >= limit
+
+
 def derive_standing_upload_authority(project_dir, *, shot_id, provider, files, account, openart_project_id=None,
                                      policy_fallback_call_id=None):
     """Retain exact legacy-format upload authority; no upload/account discovery call."""
@@ -1461,7 +1484,7 @@ def derive_standing_upload_authority(project_dir, *, shot_id, provider, files, a
         term = next(t for t in setup['source_transfer'] if t['provider'] == provider
             and t['account'] == setup['provider_accounts'][provider])
         prefix = 'upload_approval-' if provider == 'openart_cli' else 'openart_mcp_upload_authorization-'
-        if _standing_upload_batch_count(root, provider) >= term['max_batches']:
+        if _standing_upload_batch_limit_exhausted(root, term):
             raise StandingSetupRequired('retained upload batch allowance exhausted')
         execution._write_new(path, record)
         return {'upload_id': name.removeprefix(prefix).removesuffix('.json'), 'authority': record,
@@ -1469,8 +1492,8 @@ def derive_standing_upload_authority(project_dir, *, shot_id, provider, files, a
 
 
 def _refreshed_upload_start_review(root, binding, files, target_path):
-    """Project a later review of the exact retained starting image for receipt reuse."""
-    from lib import production_boards as boards
+    """Reprove a recorded first-frame upload after same-image review refreshes."""
+    from lib import production_boards as boards, production_execution as execution
     from lib.shot_contract import review_digest
     source = binding.get('source_binding', {})
     frame = source.get('frame_input', {})
@@ -1481,31 +1504,77 @@ def _refreshed_upload_start_review(root, binding, files, target_path):
             or not (root / boards.ARTIFACT).is_file()):
         return None
     asset_id = frame['asset_id']
-    earlier = frame['review_sha256']
     refs = [i for i, ref in enumerate(source['references']) if ref['id'] == asset_id
-            and ref['role'] == 'start_frame' and ref['sha256'] == frame['sha256'] and ref['review_sha256'] == earlier]
+            and ref['role'] == 'start_frame' and ref['sha256'] == frame['sha256']]
     if len(refs) != 1:
         return None
     pack = boards.load_board_pack(root)
-    observation = boards._observation(pack, asset_id, 'start_frame')
-    if (not observation or observation['review']['status'] != 'pass'
-            or boards.starting_image_blockers(root, binding['shot_id'])):
+    shared_frames = boards._shared_frame_roles(pack['specification'], binding['shot_id'])
+    if any(row['blockers'] for row in boards.starting_image_reviews(root, binding['shot_id'], pack=pack)):
         return None
-    current = observation['review']
-    current_digest = review_digest(current)
-    if (current['subject_sha256'] != frame['sha256'] or current['story_revision'] != source['story_revision']
-            or current_digest == earlier):
+    assets = {asset['id']: asset for asset in execution.load_shot_contract(root)['assets']}
+    authored_references = {ref['id']: ref for ref in pack['specification']['references']}
+
+    def passing_refresh(asset, role, sha, earlier):
+        aid = asset['id']
+        board = pack['board_bindings'].get(aid)
+        current = boards._observation(pack, aid, role)
+        if (not current or asset.get('sha256') != sha or board['sha256'] != sha
+                or _inside(root, asset['path']) != _inside(root, board['path'])
+                or not boards._binding_current(root, pack, aid)):
+            return None
+
+        def passed(row):
+            review = row['review']
+            return (row['asset_id'] == aid and role in row['roles'] and review['status'] == 'pass'
+                    and review['subject_sha256'] == sha and review['story_revision'] == source['story_revision']
+                    and row.get('image_binding', board) == board
+                    and all(check['status'] == 'pass' for check in review['predicates']
+                            if check.get('severity', 'critical') == 'critical'))
+
+        if not passed(current):
+            return None
+        current_digest = review_digest(current['review'])
+        if current_digest == earlier:
+            return current_digest
+        if current.get('origin') != 'designated_reviewer' or current['review']['reviewer'] != pack['specification']['reviewer']:
+            return None
+        # Only the uploaded start has a retained path in the source packet.
+        # An older identity review without its own image binding needs its
+        # original path from the authored reference inventory.
+        authored = authored_references.get(aid)
+        path_retained = aid == asset_id or (authored and authored['sha256'] == sha
+            and _inside(root, authored['path']) == _inside(root, board['path']))
+        for row in pack['observations']:
+            if row is current:
+                break
+            if (path_retained or 'image_binding' in row) and passed(row) and review_digest(row['review']) == earlier:
+                return current_digest
         return None
-    if not any(row['asset_id'] == asset_id and 'start_frame' in row['roles']
-            and row['review']['status'] == 'pass' and row['review']['subject_sha256'] == frame['sha256']
-            and row['review']['story_revision'] == source['story_revision'] and review_digest(row['review']) == earlier
-            for row in pack['observations']):
+
+    start = assets[asset_id]
+    current_digest = passing_refresh(start, 'start_frame', frame['sha256'], frame['review_sha256'])
+    if not current_digest or str(_inside(root, start['path'])) != target_path:
         return None
     refreshed = copy.deepcopy(binding)
     refreshed_source = refreshed['source_binding']
     refreshed_source['frame_input']['review_sha256'] = current_digest
-    refreshed_source['references'][refs[0]]['review_sha256'] = current_digest
-    return refreshed
+    for index, ref in enumerate(refreshed_source['references']):
+        asset = assets[ref['id']]
+        # Shared keyframes track the consumer observation. Other references
+        # still track the canonical asset's primary review.
+        consumer_role = ref['role'] in shared_frames.get(ref['id'], ())
+        role = ref['role'] if consumer_role else asset['role']
+        current_digest = (boards._shared_frame_review_digest(root, pack, asset, role)
+                          if consumer_role else review_digest(asset.get('review')))
+        if ref['review_sha256'] == current_digest:
+            continue
+        if index != refs[0] and (ref['role'] != 'identity_reference' or asset['role'] != 'identity_reference'):
+            return None
+        if passing_refresh(asset, role, ref['sha256'], ref['review_sha256']) != current_digest:
+            return None
+        ref['review_sha256'] = current_digest
+    return refreshed if refreshed != binding else None
 
 
 def validate_standing_mcp_upload(root, authority, *, files, account, openart_project_id,
@@ -2796,7 +2865,63 @@ def _outgoing_carrier_sources(root, pack, frame, *, visited=None, historical=Fal
     return sources
 
 
-def _frame_carrier_members(root, frame, projection, composites, *, historical=False):
+def _supplied_identity_subset(root, pack, frame, projection, asset, member, policy):
+    """Check the named on-camera subset of a supplied, non-native identity board."""
+    from lib import production_boards as boards, production_images as images, production_request as preparation
+    from lib.shot_contract import _standing_make_video, review_digest, shot_local
+
+    shot, contract = projection['shot'], projection['contract_snapshot']
+    original_cast = set(asset['cast_ids'])
+    relevant = original_cast.intersection(shot['cast_ids'])
+    if (asset['role'] != 'identity_reference' or asset['id'] == frame['asset_id']
+            or not relevant or relevant == original_cast or set(member['cast_ids']) != relevant
+            or len(member['cast_ids']) != len(relevant) or not shot_local(contract)
+            or shot.get('reference_mode', contract.get('reference_mode')) != 'frame_conditioned'):
+        return False
+
+    policy = policy if policy is not None else require_active_policy(root, shot_id=shot['id'])[0]
+    if not _standing_make_video(root, policy):
+        return False
+    locks = policy['locked']
+    if (asset['sha256'] in locks['sources'] or any(
+            lock['sha256'] == asset['sha256'] and lock['role'] == asset['role']
+            for locks_for_cast in locks['cast'].values() for lock in locks_for_cast)):
+        return False
+    original = retained_baselines(root, policy)[shot['id']]['projection']
+    if asset not in original['assets'] or frame['asset_id'] != original['shot'].get('frame_input', {}).get('asset_id'):
+        return False
+    package_binding = original['scene_snapshot'].get('metadata', {}).get('package')
+    if not package_binding or package_binding != pack.get('package_binding'):
+        return False
+    package = _json(images._bound_file(root, package_binding, 'production package'))
+    if package.get('authoring_form') == preparation.COMPACT_AUTHORING_FORM:
+        package = preparation._expand_compact_package(package)
+    spec = package['boards']
+    supplied = {item['id']: item for item in spec['references']}
+    consumers = [role for row in spec['shots'] if row['shot_id'] == shot['id'] for role in row['roles']]
+    if any(role['role'] in preparation.NATIVE_BOARD_ROLES
+            and (role['asset_id'] == asset['id']
+                 or supplied.get(role['asset_id'], {}).get('sha256') == asset['sha256'])
+            for role in consumers + spec.get('shared_roles', [])):
+        return False
+
+    for aid, source, role in ((frame['asset_id'], frame, 'start_frame'), (asset['id'], asset, asset['role'])):
+        authored = supplied.get(aid)
+        bound = pack['board_bindings'].get(aid, {})
+        current = boards._observation(pack, aid, role)
+        if (not authored or bound.get('origin') != 'reuse' or bound.get('upstream_source')
+                or authored['sha256'] != source['sha256'] or bound['sha256'] != source['sha256']
+                or _inside(root, source['path']) != _inside(root, authored['path'])
+                or _inside(root, bound['path']) != _inside(root, authored['path'])
+                or not current or current['review']['status'] != 'pass'
+                or current['review']['story_revision'] != pack['story_revision']
+                or 'review_sha256' in source and review_digest(current['review']) != source['review_sha256']
+                or not boards._binding_current(root, pack, aid)):
+            return False
+    return True
+
+
+def _frame_carrier_members(root, frame, projection, composites, *, historical=False, policy=None):
     """A frame-mode composite names exact approved sources with truthful membership.
 
     Named semantic proof remains available for provided boards. For a generated
@@ -2838,7 +2963,7 @@ def _frame_carrier_members(root, frame, projection, composites, *, historical=Fa
                            'preserved starting carrier')
     outgoing_sources = (_outgoing_carrier_sources(root, pack, frame, historical=historical)
         if composites and binding.get('upstream_source') else None)
-    seen = set()
+    seen, partial_members = set(), set()
     for composite in composites:
         if composite['sha256'] != frame['sha256'] or composite['role'] != 'start_frame':
             raise AutonomyError('frame composite does not name the actual declared starting carrier')
@@ -2846,19 +2971,25 @@ def _frame_carrier_members(root, frame, projection, composites, *, historical=Fa
             # Pending (not yet materialized) assets legitimately lack sha256;
             # they can never match an exact approved member, so skip them
             # instead of crashing. Missing/ambiguous members still fail closed.
-            matches = [a for a in projection['assets']
-                if all(key in a and a[key] == member[key] for key in ('sha256', 'role', 'cast_ids'))]
-            key = (member['sha256'], member['role'], tuple(member['cast_ids']))
-            if len(matches) != 1 or key in seen:
+            sources = [a for a in projection['assets'] if a.get('sha256') == member['sha256']
+                       and a['role'] == member['role']]
+            matches = [a for a in sources if a['cast_ids'] == member['cast_ids']]
+            if (not matches and len(sources) == 1 and not generated and outgoing_sources is None
+                    and _supplied_identity_subset(root, pack, frame, projection, sources[0], member, policy)):
+                matches = sources
+                partial_members.add(sources[0]['id'])
+            if len(matches) != 1:
+                raise AutonomyError('frame composite member is not one exact approved source')
+            asset = matches[0]
+            key = (asset['sha256'], asset['role'], tuple(asset['cast_ids']))
+            if key in seen:
                 raise AutonomyError('frame composite member is not one exact approved source')
             seen.add(key)
             if outgoing_sources is not None:
-                asset = matches[0]
                 if outgoing_sources.get(asset['id']) != {key: asset.get(key) for key in ('path', 'sha256')}:
                     raise AutonomyError('outgoing composite member was not an actual original video input ancestor')
             if not generated:
                 continue
-            asset = matches[0]
             expected = {key: asset[key] for key in ('path', 'sha256')}
             refs = [r for r in call['packet']['references'] if r['id'] == asset['id']
                     and all(r[key] == expected[key] for key in expected)]
@@ -2871,6 +3002,7 @@ def _frame_carrier_members(root, frame, projection, composites, *, historical=Fa
                 sources = _generated_carrier_sources(root, pack, frame)
                 if sources.get(asset['id']) != expected:
                     raise AutonomyError('frame composite member was not an actual generated carrier input')
+    return partial_members
 
 
 def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None, policy_context=None,
@@ -2941,6 +3073,7 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
     frozen = {(a['sha256'], a['role']) for a in actual}
     boards = review.get('composite_boards', [])
     frame = None
+    partial_members = set()
     carrier_frozen = frozen
     if not _legacy_frame and projection['shot'].get('reference_mode', projection['contract_snapshot'].get('reference_mode')) == 'frame_conditioned':
         from lib.production_execution import load_shot_contract
@@ -2951,8 +3084,11 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
         if (compiled['source_binding'].get('frame_input') != frame or not any(
                 a['path'] == frame['path'] and a['sha256'] == frame['sha256'] for a in actual)):
             raise AutonomyError('actual inputs do not carry the exact declared starting frame')
-        _frame_carrier_members(root, frame, projection, boards,
-            historical=historical is not None or policy_context is not None)
+        partial_members = _frame_carrier_members(root, frame, projection, boards,
+            historical=historical is not None or policy_context is not None, policy=policy)
+        if any(asset['id'] in partial_members and any(asset['sha256'] == a['sha256'] for a in actual)
+               for asset in projection['assets']):
+            raise AutonomyError('partial identity evidence cannot apply to an actual native source')
         # A payoff board may have an independently authored/observed start role.
         # Preserve its canonical primary role in actual inputs and direct locks.
         carrier_frozen = frozen | {(frame['sha256'], 'start_frame')}
@@ -2990,6 +3126,9 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
             continue
         if (asset['sha256'], asset['role']) in frozen:
             proof['cast'].append([asset['id'], asset['sha256'], 'direct'])
+            continue
+        if asset['id'] in partial_members:
+            proof['cast'].append([asset['id'], asset['sha256'], frame['sha256']])
             continue
         carriers = [b for b in boards if (b['sha256'], 'start_frame') in carrier_frozen and b['role'] == 'start_frame'
                     and any(m['sha256'] == asset['sha256'] and m['role'] == asset['role']
@@ -3065,7 +3204,7 @@ def _root_lock_proof(root, shot_id, *, inputs, native, profile, historical=None,
             from lib.openart_mcp import normalize_input_assets
             prompt_assets = normalize_input_assets(_openart_mcp_controls(inputs))
         canonical = preparation.compile_provider_prompt(root, shot_id, provider=provider,
-            **({'model': native['model'], 'input_assets': prompt_assets,
+            **({'model': native['model'], 'mode': native['mode'], 'input_assets': prompt_assets,
                 'openart_project_id': native['body'].get('projectId')} if provider == 'openart_mcp' else {}))
     body = preparation._body(native)
     prompt = body['params'].get('sceneDescription' if provider == 'openart_mcp' and native.get('prompt_param_path') == '/params/sceneDescription' else 'prompt')
@@ -3673,8 +3812,11 @@ def derive_scope(root, inputs, *, provider, observation=None, reuse_undispatched
             return copy.deepcopy(pending[0])
         if pending:
             raise AutonomyError('an undispatched derived scope already exists for this shot')
-        if any(a['shot_id'] == shot_id and production_kind(a) == 'motion' for a in execution._attempts(root)):
-            raise AutonomyError('episode generation limit reached: shot already has its one original request')
+        prior = [a for a in execution._attempts(root) if a['shot_id'] == shot_id and production_kind(a) == 'motion']
+        if prior:
+            from lib.autonomous_take import permits
+            if not permits(root, shot_id, provider, inputs=inputs, previous=prior):
+                raise AutonomyError('episode generation limit reached: shot already has its one original request')
         _controls_admission(root, shot_id, provider, inputs)
         check_caps(policy, shot_id, root_attempt_counts(root, policy), phase, root=root)
         index = sum('derived_from_policy' in s for s in scopes)

@@ -420,7 +420,8 @@ def generation_admission(project_dir, *, shot_id, provider, model=None, purpose,
     usage = generation_usage(root)
     used = sum(1 for i in usage['occurrences'] if i['counted'] and i['shot_id'] == shot_id
                and i['attempt_id'] != exclude_attempt_id)
-    limit = ONE_SHOT_LIMIT
+    from lib.autonomous_take import permits
+    limit = 2 if permits(root, shot_id, provider) else ONE_SHOT_LIMIT
     if used >= limit:
         reasons.append(f'episode generation limit reached for {shot_id} ({used}/{limit})')
     return {'admitted': not reasons, 'reasons': reasons, 'limit': limit, 'used': used,

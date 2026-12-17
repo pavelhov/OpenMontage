@@ -535,10 +535,13 @@ def starting_image_reviews(project_dir, shot_id, *, pack=None):
     shot = next(s for s in pack['specification']['shots'] if s['shot_id'] == shot_id)
     rows = []
     for role in shot['roles'] + pack['specification'].get('shared_roles', []):
-        if role['role'] != 'start_frame':
-            continue
         aid = role['asset_id']; binding = pack['board_bindings'].get(aid)
-        observation = _observation(pack, aid, 'start_frame')
+        # The start must pass before its dependent milestone can be drawn.
+        # Once imported, review the end before either motion or downstream reuse.
+        if role['role'] != 'start_frame' and not (
+                role['role'] == 'end_frame' and binding and standing_image_start_review(root, include_end=True)):
+            continue
+        observation = _observation(pack, aid, role['role'])
         review = (observation or {}).get('review', {})
         blockers = []
         if not binding or not _binding_current(root, pack, aid):
@@ -570,7 +573,7 @@ def starting_image_reviews(project_dir, shot_id, *, pack=None):
         intent = packet.get('board_correction_intent')
         if intent and binding == intent['rejected_binding']:
             blockers.append('corrected starting image original has not been imported')
-        rows.append({'asset_id': aid, 'roles': ['start_frame'],
+        rows.append({'asset_id': aid, 'roles': [role['role']],
             'path': binding.get('path') if binding else None,
             'sha256': binding.get('sha256') if binding else None,
             'reviewer': pack['specification']['reviewer'], 'required_predicates': required,
@@ -606,6 +609,15 @@ def _correction_pending(pack, slot_id):
     return bool(intent and pack['board_bindings'].get(slot_id) == intent['rejected_binding'])
 
 
+def _correction_review(root, pack, shot_id, slot):
+    """Resolve the reviewed shot role independently of the board's drawing role."""
+    rows = [row for row in starting_image_reviews(root, shot_id, pack=pack)
+            if row['asset_id'] == slot]
+    if len(rows) != 1:
+        raise ValueError('starting-image correction needs one reviewed frame role in this shot')
+    return rows[0]
+
+
 def validate_start_image_correction(root, pack, record, *, images):
     """Revalidate the retained correction against the current failed original."""
     from lib import production_autonomy as autonomy
@@ -618,7 +630,9 @@ def validate_start_image_correction(root, pack, record, *, images):
     if node['shot_id'] != intent['shot_id'] or 'upstream_source' in node:
         raise ValueError('only the declared generated starting image can be corrected')
     from lib.production_video_guard import read_video_duplicate_blocks
-    if read_video_duplicate_blocks(root, intent['shot_id']):
+    consumers = {s['shot_id'] for s in pack['specification']['shots']
+                 if any(r['asset_id'] == slot for r in s['roles'])}
+    if any(read_video_duplicate_blocks(root, sid) for sid in consumers | {intent['shot_id']}):
         raise ValueError('a counted or uncertain video original forbids starting-image correction')
     if pack['board_bindings'].get(slot) != intent['rejected_binding'] or not _binding_current(root, pack, slot):
         raise ValueError('starting-image correction no longer binds its current original')
@@ -627,17 +641,17 @@ def validate_start_image_correction(root, pack, record, *, images):
     original = images.image_call_status(root, intent['rejected_binding']['call_id'])
     if original['state'] != 'imported' or not original.get('output_current'):
         raise ValueError('starting-image correction needs settled imported original bytes')
-    observation = _observation(pack, slot, 'start_frame')
+    row = _correction_review(root, pack, intent['shot_id'], slot)
+    observation = _observation(pack, slot, row['roles'][0])
     review = (observation or {}).get('review', {})
-    row = next((r for r in starting_image_reviews(root, intent['shot_id'], pack=pack) if r['asset_id'] == slot), None)
-    required = row['required_predicates'] if row is not None else []
+    required = row['required_predicates']
     if (not observation or observation.get('origin') != 'designated_reviewer'
             or review.get('reviewer') != pack['specification']['reviewer']
             or review.get('status') != 'fail' or _digest(review) != intent['review_sha256']
             or not any(p['name'] in required and p['status'] == 'fail' and p.get('severity') == 'critical'
                 for p in review.get('predicates', []))):
         raise ValueError('starting-image correction needs its actual named failed current-byte review')
-    if row is None or any(len([p for p in review['predicates'] if p['name'] == name
+    if any(len([p for p in review['predicates'] if p['name'] == name
             and p.get('severity') == 'critical' and p.get('evidence', '').strip()]) != 1 for name in required):
         raise ValueError('starting-image correction requires all actual required image checks')
     if (record['slot_id'] != slot or record['arguments']['prompt'] != intent['prompt']
@@ -665,6 +679,8 @@ def _prepare_start_image_correction(project_dir, asset_id, prompt, *, images):
     from lib import production_autonomy as autonomy
     root = Path(project_dir).resolve()
     autonomy.require_active_policy(root)
+    if not autonomy.standing_image_start_review(root):
+        raise ValueError('starting-image correction requires explicit future run authority')
     pack = load_board_pack(root)
     previous = pack['image_packets'][asset_id]
     if _correction_pending(pack, asset_id):
@@ -673,10 +689,10 @@ def _prepare_start_image_correction(project_dir, asset_id, prompt, *, images):
             raise ValueError('pending correction already binds another exact prompt; collect its original')
         return deepcopy(previous)
     node = pack['prompt_pack'][asset_id]
-    observation = _observation(pack, asset_id, 'start_frame')
+    row = _correction_review(root, pack, node['shot_id'], asset_id)
     intent = {'slot_id': asset_id, 'shot_id': node['shot_id'],
         'rejected_binding': deepcopy(pack['board_bindings'][asset_id]),
-        'review_sha256': _digest((observation or {}).get('review', {})), 'prompt': prompt}
+        'review_sha256': row['review_sha256'], 'prompt': prompt}
     record = deepcopy(previous)
     record['board_correction_intent'] = intent
     record['arguments']['prompt'] = prompt
@@ -785,7 +801,7 @@ def board_schedule(project_dir, *, images):
         if not missing and standing_image_start_review(root):
             for source in node.get('reference_ids', []) + node.get('image_dependencies', []):
                 source_node = nodes.get(source)
-                if source_node and source_node['role'] == 'start_frame':
+                if source_node:
                     rows = starting_image_reviews(root, source_node['shot_id'], pack=pack)
                     if any(row['asset_id'] == source and row['blockers'] for row in rows):
                         missing.append(source + ': starting-image review is not pass')

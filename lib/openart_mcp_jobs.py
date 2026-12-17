@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import base64
 import fcntl
+import hashlib
 import json
 import math
 import os
@@ -168,7 +169,9 @@ def _load(root, aid):
     if state.get('history_match_proof_sha256') is not None:
         proof = _read(proof_path)
         if (mcp.digest(proof) != state['history_match_proof_sha256']
-                or _history_match(root, state, proof['evidence']) != proof.get('outcome')
+                or mcp.digest(proof['evidence']) != proof.get('evidence_sha256')
+                or _history_match(root, state, proof['evidence'],
+                                  legacy_replay=proof.get('version') == '1.0') != proof.get('outcome')
                 or state.get('receipt') != proof['outcome']):
             _fail('original_reply_mismatch', 'retained same-original history proof changed')
     return state
@@ -219,6 +222,21 @@ def _history_owners(root,history,exclude):
         aid=path.parent.name
         if aid==exclude:continue
         state=_load(root,aid);receipts=[state.get('receipt'),*state['status_observations']]
+        # A crash between retaining the proof and promoting state must not
+        # let a second attempt claim that original via a late host reply.
+        proof_path = path.parent / 'history-match-proof.json'
+        evidence_path = path.parent / 'history-evidence.json'
+        if proof_path.exists() and not state.get('history_match_proof_sha256'):
+            proof = _read(proof_path)
+            if (mcp.digest(proof.get('evidence')) != proof.get('evidence_sha256')
+                    or _history_match(root, state, proof['evidence']) != proof.get('outcome')):
+                _fail('original_reply_mismatch', 'pending history proof changed')
+            receipts.append(proof['outcome'])
+        elif evidence_path.exists() and not proof_path.exists() and not state.get('receipt'):
+            # The evidence is retained immediately before the proof. During
+            # that earlier crash window it can hold a conflicting claim, but
+            # never authorize promotion without a bound recovery request.
+            receipts.append(_history_match(root, state, _read(evidence_path)))
         reply_path=path.parent/'original-host-reply.json'
         if reply_path.exists() and not state.get('receipt_correction_sha256'):
             reply=_read(reply_path)
@@ -323,6 +341,8 @@ def begin(project_dir, attempt_id, *, authority_fn):
         authority, native = _authority(state['frozen']['generation_inputs'], aid, authority_fn)
         if mcp.digest(authority) != state['authority_sha256'] or mcp.digest(native) != mcp.digest(state['frozen']['native']):
             _fail('authority_changed', 'approval/account/native/source drifted after preparation')
+        from lib.private_trial_gate import intercept
+        intercept(root, 'video', attempt=aid, authority=authority, native=native)
         envelope = {'tool':'mcp__codex_apps__openart_openart_generate_video', 'arguments':copy.deepcopy(native['body'])}
         state['begin_envelope'] = envelope; state['status'] = 'uncertain'
         _event(state, 'begin_consumed_before_handoff', envelope_sha256=mcp.digest(envelope))
@@ -347,6 +367,9 @@ def receive(project_dir, attempt_id, *, outcome=None, error=None, host_result=No
                     _save(root, aid, state)
                 return attempt_state(root, aid)
             _fail('receipt_exists', 'original connector receipt cannot be replaced')
+        if any((reply_path.parent / name).exists()
+               for name in ('history-match-proof.json', 'history-evidence.json')):
+            _fail('receipt_exists', 'reconcile retained original history evidence before recording a late reply')
         terminal_without_id = (isinstance(outcome, dict) and outcome.get('status') in {'FAILED', 'CANCELLED'}
                                and outcome.get('historyId') is None)
         if error is not None or not isinstance(outcome, dict) or (not terminal_without_id
@@ -394,7 +417,52 @@ def _history_payload(observation, tool):
     return reply['structuredContent']
 
 
-def _history_match(root, state, evidence):
+def _swift_history_projection(root, native, rows):
+    """Compare the Swift connector's saved PNG facts without altering the raw observations."""
+    submitted = native['body']['params']
+    prompt = submitted.get('prompt')
+    frame = submitted.get('startFrame')
+    assets = native.get('input_assets', [])
+    if (native['model'] != 'minimax-h3-swift' or native['mode'] != 'image2video'
+            or len(assets) != 1 or assets[0].get('role') != 'first_frame'
+            or not isinstance(frame, dict) or set(frame) != {'id', 'url', 'label', 'type'}
+            or frame['type'] != 'image' or not frame['id'] or not frame['url']
+            or not isinstance(prompt, str) or not prompt.endswith('\n')
+            or not prompt[:-1] or prompt[-2].isspace()):
+        return rows
+
+    def project(row):
+        if not isinstance(row, dict):
+            return row
+        saved = row.get('input')
+        if not isinstance(saved, dict) or saved.get('prompt') != prompt[:-1]:
+            return row
+        # A second near-match must participate in the ordinary ambiguity check,
+        # even if the connector omitted its source details.
+        params = dict(saved, prompt=prompt)
+        projected = dict(row, input=params)
+        if row.get('prompt') == prompt[:-1]:
+            projected['prompt'] = prompt
+        start = params.get('startFrame')
+        if (not isinstance(start, dict) or set(start) != set(frame) | {'metadata'}
+                or any(start[k] != v for k, v in frame.items())):
+            return projected
+        source = assets[0]
+        path = _inside(root, source['source_path'])
+        data = path.read_bytes()
+        if (hashlib.sha256(data).hexdigest() != source['source_sha256']
+                or data[:16] != b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR'):
+            _fail('original_binding_unavailable', 'Swift starting PNG changed or unavailable')
+        expected = {'media_type': 'image', 'format': 'png', 'file_size_bytes': len(data),
+                    'width': int.from_bytes(data[16:20], 'big'), 'height': int.from_bytes(data[20:24], 'big')}
+        if mcp.digest(start['metadata']) != mcp.digest(expected):
+            _fail('original_identity_mismatch', 'saved Swift metadata contradicts starting PNG')
+        params['startFrame'] = frame
+        return projected
+    return [project(row) for row in rows]
+
+
+def _history_match(root, state, evidence, *, legacy_replay=False):
     """Positive saved-input identification only; output geometry is never input."""
     native = state['frozen']['native']; body = native['body']
     expected = {'version': '1.0', 'kind': 'openart_same_original_history',
@@ -408,7 +476,13 @@ def _history_match(root, state, evidence):
             or len([e for e in state['events'] if e['kind'] == 'begin_consumed_before_handoff']) != 1):
         _fail('not_begun', 'one consumed original begin is required for history recovery')
     account = _history_payload(evidence.get('account'), 'account_get')
-    history = _history_payload(evidence.get('history'), 'creation_list')
+    # New lookups use the connector's data-only reader. Keep the historical
+    # list wrapper for replay, and never mix tools within one cursor chain.
+    first = evidence.get('history')
+    tool = ('creation_find' if not legacy_replay and isinstance(first, dict)
+            and first.get('tool_name') == 'mcp__codex_apps__openart_openart_creation_find'
+            else 'creation_list')
+    history = _history_payload(first, tool)
     original_account = mcp.load_account(
         _retained_sha256=native['account_binding']['account_observation_sha256'])['data']
     uid = account.get('user', {}).get('uid') if isinstance(account.get('user'), dict) else None
@@ -435,11 +509,28 @@ def _history_match(root, state, evidence):
     pages = evidence.get('history_pages', [])
     if rows is None or not isinstance(pages, list):
         _fail('original_binding_unavailable', 'actual project history items required')
+    # Pagination can prove completeness only for an unfiltered query.
+    # Unknown selectors (including favorites) must not narrow the candidate set.
+    for observation in [evidence['history'], *pages]:
+        data = _history_payload(observation, tool)
+        if not legacy_replay and (data.get('favorite', False) is not False
+                or set(data) - {'favorite', 'projectId', 'hasMore', 'nextCursor',
+                                'workspace', 'items', 'hideMedia'}):
+            _fail('original_binding_unavailable', 'filtered or unsupported project history response')
+        args = observation['arguments']
+        if tool == 'creation_find' and ('pageSize' in args
+                or type(args.get('limit', 20)) is not int or args.get('limit', 20) > 50):
+            _fail('original_binding_unavailable', 'invalid creation_find pagination arguments')
+        if set(args) - {'projectId', 'mediaType', 'cursor', 'limit', 'pageSize'}:
+            _fail('original_binding_unavailable', 'unfiltered project history required')
+        for size in ('limit', 'pageSize'):
+            if size in args and (type(args[size]) is not int or args[size] < 1):
+                _fail('original_binding_unavailable', 'invalid history page size')
     previous = history
     seen_cursors = set()
     seen_pages = {mcp.digest(history)}
     for observation in pages:
-        page = _history_payload(observation, 'creation_list')
+        page = _history_payload(observation, tool)
         cursor = previous.get('nextCursor')
         if (previous.get('hasMore') is not True or not isinstance(cursor, str) or not cursor
                 or cursor in seen_cursors or observation['arguments'].get('cursor') != cursor
@@ -449,7 +540,7 @@ def _history_match(root, state, evidence):
                 or mcp.digest(page) in seen_pages):
             _fail('original_binding_unavailable', 'history pagination must retain the actual same-project cursor chain')
         seen_cursors.add(cursor); seen_pages.add(mcp.digest(page)); rows.extend(page['items']); previous = page
-    if previous.get('hasMore') is not False:
+    if previous.get('hasMore') is not False or previous.get('nextCursor') not in (None, ''):
         _fail('original_binding_unavailable', 'complete project history required to exclude ambiguous originals')
     # Time never identifies a job, but a known creation before this consumed
     # begin cannot be its original. OpenArt history createdAt is epoch millis.
@@ -466,37 +557,57 @@ def _history_match(root, state, evidence):
     def contradicts(observed, expected):
         # Missing nested source IDs/settings leave uncertainty, rather than
         # excluding a second otherwise compatible history from consideration.
+        if not legacy_replay and (observed is None or observed == ''):
+            return False
         if isinstance(observed, dict) and isinstance(expected, dict):
             return any(k in observed and contradicts(observed[k], v) for k, v in expected.items())
         if isinstance(observed, list) and isinstance(expected, list):
             return len(observed) != len(expected) or any(contradicts(a, b) for a, b in zip(observed, expected))
         return mcp.digest(observed) != mcp.digest(expected)
+    if not legacy_replay:
+        rows = _swift_history_projection(root, native, rows)
     candidates = {}; compatible_ids = set(); unidentified_compatible = False
+    def image_roles(row):
+        # The connector may include display-only thumbnailUrl metadata.
+        images = row['inputImages']
+        if legacy_replay:
+            return images
+        if (not isinstance(images, list) or not images or any(not isinstance(image, dict)
+                or set(image) - {'role', 'url', 'thumbnailUrl'}
+                or not image.get('role') or not image.get('url') for image in images)):
+            _fail('original_binding_unavailable', 'incomplete ordered history image evidence')
+        return [{'role': image['role'], 'url': image['url']} for image in images]
     for row in rows:
         if not isinstance(row, dict):
             _fail('original_binding_unavailable', 'malformed history item')
-        if any(key in row and row[key] != value for key, value in
+        if any(key in row and contradicts(row[key], value) for key, value in
                (('model', native['model']), ('mode', native['mode']))):
             continue
-        if row.get('sourceType') != 'generation' or row.get('mediaType') != 'video' or before_begin(row): continue
+        if before_begin(row): continue
+        # A missing type is insufficient for adoption, but cannot rule out a
+        # competing job. Only positively different types exclude a row.
+        if any(isinstance(row.get(k), str) and row[k].strip() and row[k] != v
+               for k, v in (('sourceType', 'generation'), ('mediaType', 'video'))):
+            continue
         saved = row.get('input')
         # Providers may retain either the native body or its flat params. Never
         # infer missing settings from timestamps, thumbnails or output metadata.
         params = saved.get('params', saved) if isinstance(saved, dict) else None
         if isinstance(params, dict) and contradicts(params, body['params']): continue
-        if isinstance(saved, dict) and any(key in saved and saved[key] != value for key, value in
+        if isinstance(saved, dict) and any(key in saved and contradicts(saved[key], value) for key, value in
                (('model', native['model']), ('mode', native['mode']), ('projectId', project))):
             continue
         prompt = body['params'].get('prompt', body['params'].get('sceneDescription'))
-        if 'prompt' in row and row['prompt'] != prompt: continue
+        if 'prompt' in row and contradicts(row['prompt'], prompt): continue
         history_id = row.get('historyId')
         if 'inputImages' in row:
             frames = [{'role': role, 'url': body['params'][field]['url']} for field, role in
                       (('startFrame', 'start'), ('endFrame', 'end')) if field in body['params']]
-            if frames and row['inputImages'] != frames: continue
+            if frames and image_roles(row) != frames: continue
         if not isinstance(history_id, str) or not history_id:
             unidentified_compatible = True; continue
         compatible_ids.add(history_id)
+        if row.get('sourceType') != 'generation' or row.get('mediaType') != 'video': continue
         if row.get('model') != native['model'] or row.get('mode') != native['mode']: continue
         if not isinstance(params, dict) or any(key not in params or mcp.digest(params[key]) != mcp.digest(value)
                 for key, value in body['params'].items()): continue
@@ -522,7 +633,7 @@ def _history_match(root, state, evidence):
                 or any(key in saved and saved[key] != value for key, value in
                        (('model', native['model']), ('mode', native['mode']), ('projectId', project)))
                 or 'prompt' in row and row['prompt'] != prompt
-                or frames and 'inputImages' in row and row['inputImages'] != frames):
+                or frames and 'inputImages' in row and image_roles(row) != frames):
             _fail('original_identity_mismatch', 'same-history resource rows contradict or omit saved original inputs')
     details = evidence.get('details', [])
     if not isinstance(details, list): _fail('original_binding_unavailable', 'history details must be actual host observations')
@@ -556,21 +667,25 @@ def _resume_history(root, aid, request_sha256, binding):
         evidence = _read(path)
         if _sha(path) != binding['sha256']:
             _fail('original_binding_unavailable', 'history evidence bytes changed')
-        outcome = _history_match(root, state, evidence)
+        proof_path = _path(root, aid).parent/'history-match-proof.json'
+        previous = _read(proof_path) if proof_path.exists() else None
+        # Only an already promoted immutable proof can use its old comparison.
+        # A caller cannot opt a new recovery into the historical reader.
+        legacy = bool(previous and state.get('history_match_proof_sha256')
+                      and previous.get('version') == '1.0' and previous.get('evidence') == evidence)
+        outcome = _history_match(root, state, evidence, legacy_replay=legacy)
         if _history_owners(root, outcome['historyId'], aid):
             _fail('original_history_reused', 'matched history already belongs to another retained attempt')
-        proof = {'version': '1.0', 'kind': 'same_original_history_match',
+        proof = {'version': previous['version'] if previous else '1.1', 'kind': 'same_original_history_match',
                  'evidence': evidence, 'evidence_sha256': mcp.digest(evidence), 'outcome': outcome}
-        proof_path = _path(root, aid).parent/'history-match-proof.json'
-        if proof_path.exists():
-            if _read(proof_path) != proof:
-                _fail('receipt_exists', 'immutable history match proof cannot be replaced')
-        elif (state['status'] != 'uncertain' or state['receipt'] is not None
+        if previous is not None and previous != proof:
+            _fail('receipt_exists', 'immutable history match proof cannot be replaced')
+        if state.get('history_match_proof_sha256'):
+            return attempt_state(root, aid)
+        if (state['status'] != 'uncertain' or state['receipt'] is not None
               or state['status_observations'] or state.get('output') or state.get('download_receipt')
               or (_path(root, aid).parent/'original-host-reply.json').exists()):
             _fail('original_recovery_unavailable', 'history recovery requires a consumed uncertain original without a submission receipt')
-        if state.get('history_match_proof_sha256'):
-            return attempt_state(root, aid)
         # Keep a local immutable replay file as well as the match proof; neither
         # depends on the host's temporary evidence path surviving a restart.
         retained_evidence = _path(root, aid).parent/'history-evidence.json'
@@ -940,10 +1055,12 @@ def _capture_evidence(root,inputs,native,authority):
         _fail('evidence_changed','contract changed while capturing reference evidence')
     reference_hashes={}
     consumer_roles = []
+    shared_frames = {}
     board_path = root / 'artifacts/board_preparation.json'
     if board_path.exists():
         from lib import production_boards as boards
         pack = boards.load_board_pack(root)
+        shared_frames = boards._shared_frame_roles(pack['specification'], authority['shot_id'])
         consumer_roles = [role for shot in pack['specification']['shots']
                           if shot['shot_id'] == authority['shot_id'] for role in shot['roles']]
         if pack.get('package_binding'):
@@ -958,8 +1075,12 @@ def _capture_evidence(root,inputs,native,authority):
             role['asset_id'] == asset['id'] and role['role'] == row['role']
             and ('time_seconds' not in row or role.get('time_seconds') == row['time_seconds'])
             for role in consumer_roles)
+        # Match the source packet's role-specific review for a shared end/start pin.
+        expected_review = review_digest(asset['review'])
+        if row['role'] in shared_frames.get(asset['id'], ()):
+            expected_review = boards._shared_frame_review_digest(root, pack, asset, row['role'])
         if (not role_bound or any(asset[key]!=row[key] for key in ('cast_ids','sha256'))
-                or review_digest(asset['review'])!=row['review_sha256']
+                or expected_review!=row['review_sha256']
                 or not path.is_file() or file_sha256(path)!=row['sha256']):
             _fail('evidence_changed','source reference binding or bytes changed')
         paths.append(path);reference_hashes[path]=row['sha256']
@@ -1183,8 +1304,24 @@ def _upload_authority(root, files, declaration, account, project_id, *, _histori
 def prepare_upload(project_dir, *, files, billing_declaration, openart_project_id=None):
     import uuid
     root=_root(project_dir)
+    from lib.private_trial_gate import intercept
+    request = {'files': files, 'projectId': openart_project_id}
+
+    def inspect_locked(inspect):
+        with _lock(root):
+            # Inspect the selected authorization and local observation only.
+            # A declaration cannot authorize transfer or bypass _upload_authority.
+            inspect(root, 'upload', None, {
+                'declaration': billing_declaration,
+                'account_uid_sha256': mcp.account_summary()['uid_sha256'],
+            }, request)
+
+    intercept(root, 'upload', native=request, inspect_locked=inspect_locked)
     if not isinstance(files,list) or not 1<=len(files)<=10 or any(not isinstance(p,str) for p in files): _fail('invalid_argument','upload requires one to ten ordered source paths')
     with _lock(root):
+        from lib.prior_image_usage import replacement_motion_blocked
+        if replacement_motion_blocked(root):
+            _fail('source_invalid', 'Storyboard replacement scope excludes upload')
         account=mcp.account_summary(); manifest=[]
         for supplied in files:
             path=_inside(root,supplied)
@@ -1193,6 +1330,9 @@ def prepare_upload(project_dir, *, files, billing_declaration, openart_project_i
             manifest.append({'path':str(path),'sha256':sha,'type':_media_type(path)})
         if len({r['path'] for r in manifest})!=len(manifest): _fail('source_invalid','duplicate upload source paths are ambiguous')
         authority,authority_sha=_upload_authority(root,manifest,billing_declaration,account,openart_project_id)
+        from lib.production_execution import _replacement_only
+        if _replacement_only(root) and not authority.get('derived_from_standing_run'):
+            _fail('upload_authority_invalid', 'Reviewed storyboard upload requires standing authority')
         if (not str(account.get('classification', '')).startswith('synthetic_fixture')
                 and not authority.get('derived_from_standing_run', {}).get('policy_fallback')):
             from lib import production_autonomy as autonomy
@@ -1227,8 +1367,43 @@ def prepare_upload(project_dir, *, files, billing_declaration, openart_project_i
             'frozen':frozen,'frozen_sha256':mcp.digest(frozen),'authorization_sha256':authority_sha,'result':None})
         return {'upload_id':uid,**envelope,'billing':{'kind':'unknown_upload_cost','enforceable_credit_ceiling':False,'delayed_charges_unknown':True},'generation_enabled':False}
 
+def _matches_chat_attachment_event(root, binding, manifest, error_path):
+    """Verify the original user image event, including the attached bytes in order."""
+    if not isinstance(binding, dict) or set(binding) != {'path', 'sha256'}:
+        return False
+    event_path = _inside(root, binding['path'])
+    if _sha(event_path) != binding['sha256']:
+        return False
+    event = json.loads(event_path.read_text())
+    if not isinstance(event, dict) or event.get('type') != 'response_item':
+        return False
+    message = event.get('payload')
+    if (not isinstance(message, dict) or message.get('role') != 'user' or message.get('type') != 'message'
+            or not message.get('id') or not isinstance(message.get('content'), list)):
+        return False
+    try:
+        sent = datetime.fromisoformat(event['timestamp'])
+        if sent.tzinfo is None or sent.timestamp() > error_path.stat().st_mtime:
+            return False
+        attached = []
+        parts = message['content']
+        for i, part in enumerate(parts):
+            if part.get('type') != 'input_image':
+                continue
+            tag = parts[i - 1] if i else {}
+            name = re.fullmatch(r'<image name=[^<>]+ path="([^"]+)">', tag.get('text', ''))
+            mime, separator, encoded = part['image_url'].partition(',')
+            if (tag.get('type') != 'input_text' or not name or not separator
+                    or not re.fullmatch(r'data:image/[a-zA-Z0-9.+-]+;base64', mime)):
+                return False
+            attached.append((name.group(1), hashlib.sha256(base64.b64decode(encoded, validate=True)).hexdigest()))
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
+    return attached == [(source['path'], source['sha256']) for source in manifest]
+
+
 def _validate_upload_transport_error(root, batch, observed_error):
-    if (not isinstance(observed_error, dict) or set(observed_error) != {'path', 'sha256'}
+    if (not isinstance(observed_error, dict) or set(observed_error) not in ({'path', 'sha256'}, {'path', 'sha256', 'chat_attachment_event'})
             or _sha(_inside(root, observed_error['path'])) != observed_error['sha256']):
         _fail('upload_retry_invalid', 'reserved source retry error evidence changed')
     observation = json.loads(_inside(root, observed_error['path']).read_text())
@@ -1242,19 +1417,34 @@ def _validate_upload_transport_error(root, batch, observed_error):
     text = '\n'.join(row['text'] for row in content)
     http_send_failure = all(term in text for term in ('Transport send error', 'HTTP request failed',
         'error sending request for url'))
-    file_send_failure = len(content) == 1 and any(text == (
-        f'tool call error: failed to upload `{snapshot["path"]}` for `files[{index}]`: '
+    frozen = batch['frozen']
+    expected_args = envelope['arguments']
+    actual_args = observation.get('arguments')
+    snapshot_args = actual_args == expected_args
+    # A host can attach the original approved files from the manifest. Accept that
+    # spelling only for an exact file-send error naming the file the host used.
+    sources = frozen['manifest']
+    snapshots = frozen['source_snapshots']
+    manifest_args = (not snapshot_args
+        and actual_args == {**expected_args, 'files': [source['path'] for source in sources]}
+        and len(sources) == len(snapshots)
+        and _matches_chat_attachment_event(root, observed_error.get('chat_attachment_event'),
+                                           sources, _inside(root, observed_error['path']))
+        and all(source['sha256'] == snapshot['sha256'] == _sha(_inside(root, source['path']))
+                == _sha(_inside(root, snapshot['path'])) for source, snapshot in zip(sources, snapshots)))
+    file_send_failure = (snapshot_args or manifest_args) and len(content) == 1 and any(text == (
+        f'tool call error: failed to upload `{actual_path}` for `files[{index}]`: '
         'failed to send OpenAI file request to https://chatgpt.com/backend-api/files: '
         'error sending request for url (https://chatgpt.com/backend-api/files)')
-        for index, snapshot in enumerate(batch['frozen']['source_snapshots']))
+        for index, actual_path in enumerate(actual_args['files']))
     closed_transport = len(content) == 1 and text == (
         'tool call error: tool call failed for `codex_apps/openart.openart_upload_import`'
         '\n\nCaused by:\n    Transport closed')
-    # The exact file-send template only varies by the retained snapshot path.
+    # The exact file-send template only varies by the validated file path and index.
     # A denial word or status-like digits in that path are not an HTTP denial.
     denied = not file_send_failure and any(term in text.lower() for term in (
         'denied', 'policy', 'rejected', 'forbidden', 'unauthorized', 'permission', '401', '403'))
-    if (observation.get('tool_name') != envelope['tool'] or observation.get('arguments') != envelope['arguments']
+    if (observation.get('tool_name') != envelope['tool'] or not (snapshot_args or (manifest_args and file_send_failure))
             or envelope['tool'] != 'mcp__codex_apps__openart_openart_upload_import'
             or error.get('isError') is not True or set(error) != {'isError', 'content'}
             or not content or any(not isinstance(row, dict) or row.get('type') != 'text' for row in content)
@@ -1288,11 +1478,16 @@ def retry_upload_after_transport_error(project_dir, *, upload_id, observed_error
     """Reserve a same-envelope source retry, at most three total invocations.
 
     This neither proves the first transfer absent nor promises backend dedup.
-    The extra invocation consumes standing transfer allowance before handoff.
+    The extra invocation counts toward any standing transfer allowance.
     """
     from lib import production_autonomy as autonomy, production_execution as execution
     root = _root(project_dir); uid = _id(upload_id)
+    from lib.private_trial_gate import intercept
+    intercept(root, 'upload_retry')
     with execution._lock(root), _lock(root):
+        from lib.prior_image_usage import replacement_motion_blocked
+        if replacement_motion_blocked(root):
+            _fail('source_invalid', 'Storyboard replacement scope excludes upload')
         path = root/'openart_mcp/uploads'/(uid+'.json')
         retained = _read(path); frozen = retained['frozen']
         if (retained.get('upload_id') != uid or retained.get('status') != 'consumed_awaiting_original_receipt'
@@ -1327,7 +1522,7 @@ def retry_upload_after_transport_error(project_dir, *, upload_id, observed_error
         setup = autonomy.effective_standing_setup(root, policy)
         term = next(t for t in setup['source_transfer'] if t['provider'] == 'openart_mcp'
             and t['account'] == setup['provider_accounts']['openart_mcp'])
-        if autonomy._standing_upload_batch_count(root, 'openart_mcp') >= term['max_batches']:
+        if autonomy._standing_upload_batch_limit_exhausted(root, term):
             _fail('upload_consumed', 'standing source transfer batch allowance exhausted')
         invocation = 3 if retry is not None else 2
         if retry is not None:

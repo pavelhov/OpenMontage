@@ -41,6 +41,10 @@ def retimed(tmp_path, request):
               'codec': 'libx264', 'reason': 'Synthetic editor-selected retained intervals',
               'intervals': [{'start_seconds': 0, 'end_seconds': 1, 'content': 'dialogue'},
                             {'start_seconds': 2, 'end_seconds': 3, 'content': 'nonspeaking'}]}
+    if "lapse" in request.fixturenames:
+        speed, hold = request.getfixturevalue("lapse")
+        inputs["intervals"] = [dict(start_seconds=0, end_seconds=3, content="nonspeaking",
+                                    speed=speed, hold_seconds=hold)]
     result = VideoTrimmer().execute(inputs)
     assert result.success, result.error
     recipe = {'version': '1.0', 'operation': 'canonical_video_trimmer_retime', 'input': binding(source),
@@ -326,3 +330,25 @@ def test_registered_retime_new_subprocess_failure_cannot_reuse_prior_sample(regi
         monkeypatch.setattr(subprocess, 'run', failed_sample)
         with pytest.raises(ValueError, match='cannot verify retained outgoing frame'):
             check(value, record)
+
+
+@pytest.mark.parametrize('lapse', [(3, 0), (3, 1), (5, 1)])
+def test_time_lapse_replay_and_silent_freeze(lapse, retimed):
+    speed, hold = lapse
+    value, _, _, has_audio = retimed
+    timing = validate(retimed)
+    assert timing['duration_seconds'] == pytest.approx(3 / speed + hold, abs=0.07)
+    assert timing['time_map'][0]['hold_seconds'] == hold
+    if not hold:
+        return
+    path = value['output']['path']
+    if has_audio:
+        samples = subprocess.run(['ffmpeg', '-v', 'error', '-ss', str(3/speed + 0.25), '-i', path,
+            '-t', '0.3', '-f', 's16le', '-ac', '1', '-'], capture_output=True, check=True).stdout
+        assert samples and not any(samples)
+    # Lossy encoding can introduce tiny differences between repeated frames.
+    def pixels(at):
+        return subprocess.run(['ffmpeg', '-v', 'error', '-ss', str(at), '-i', path,
+            '-frames:v', '1', '-pix_fmt', 'gray', '-f', 'rawvideo', '-'], capture_output=True, check=True).stdout
+    a, b = pixels(3/speed + 0.15), pixels(3/speed + 0.8)
+    assert a and len(a) == len(b) and sum(abs(x-y) for x,y in zip(a,b)) / len(a) < 2

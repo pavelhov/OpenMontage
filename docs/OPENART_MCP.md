@@ -85,9 +85,9 @@ frozen sources readable. A terminal `FAILED` or `CANCELLED` submission reply is
 retained immediately as terminal evidence; it does not create a pending polling
 step or authorize another submission.
 
-The current `upload_import` connector contract makes no promise about upload spend or delayed charges. Treat upload exposure as unknown with no enforceable credit ceiling; do not claim a fee or delay will occur. At episode proposal, name the episode and shots, exact MCP route/account/project/model/mode scope, necessary board/reference source categories, and bounded source and upload-batch counts. Show any available request-applicable generation credit estimates as estimates; the actual charge remains unknown and has no enforceable ceiling. One explicit episode approval can cover this bounded plan, including source transfers and the named generation policy; do not add a routine second billing/upload prompt after that approval.
+The current `upload_import` connector contract leaves upload costs and delayed charges unknown. At episode proposal, name the episode and shots, exact MCP route, account, Project, model and mode, and the planned source categories and file counts. Distinguish the planned batch count from any finite cap in the creator's standing setup. An authenticated OpenArt MCP transfer term with `max_batches: null` has no episode-wide batch cap. Show generation credit estimates as estimates. One explicit episode approval can cover the named source and generation scope.
 
-When reviewed source bytes exist, first verify that the later batch's shots, roles, and source categories, and the cumulative source-file and batch counts, fit the upfront approved scope. The wrapper does not parse or enforce those human-approved episode boundaries. Then materialize the existing exact per-batch source-transfer authorization in retained project artifacts. It must bind `provider: "openart_mcp"`, `status: "approved"`, `purpose: "source_transfer_only"`, current project/story revision, observed account UID hash, OpenArt project ID, ordered exact file paths and hashes, `no_enforceable_credit_ceiling: true`, `delayed_charges_unknown: true`, and `max_upload_batches: 1`, plus the named approver and current in-project approval evidence `path` and `sha256` linked to the same upfront episode approval. Pass only its opaque ID as `billing_declaration.upload_authorization_id`. The wrapper independently verifies each file against the current reviewed source contract. This exact later binding does not require another human prompt while the approved scope remains unchanged. If the route, account/project, model/mode scope, source categories/counts, or other approved boundary changes, obtain fresh approval. Caller-supplied claims or approval objects cannot grant authority.
+When reviewed source bytes exist, verify the batch's shots, roles and source categories against the upfront approval and apply any approved finite caps. Count every transfer invocation in the retained evidence. Then materialize the exact per-batch authorization in the project. It binds `provider: "openart_mcp"`, `status: "approved"`, `purpose: "source_transfer_only"`, the current project and story revision, observed account UID hash, OpenArt Project, ordered exact file paths and hashes, `no_enforceable_credit_ceiling: true`, `delayed_charges_unknown: true`, and `max_upload_batches: 1`. Bind the approver and in-project approval evidence by `path` and `sha256` to the same upfront approval. Pass its opaque ID as `billing_declaration.upload_authorization_id`. The wrapper verifies each file against the reviewed source contract. An eligible evidenced retry of the same upload needs no count increase when the standing setup has no batch cap. Changed approved sources, route, account, Project, or other scope require fresh approval.
 
 One physical source file may have multiple contract IDs and roles, such as a payoff board also serving as a shot's end frame. For source transfer, every alias at that resolved in-project path must bind the current file hash and be a required, reviewed source of at least one currently eligible shot, including its current selected upstream evidence. Sharing a cast or file hash alone supplies no authority. The upload batch counts that file once. Reusing a retained upload still verifies current source bytes and asset reviews against its immutable receipt; governed generation preparation separately validates the target shot, exact native roles, current upstream eligibility and required frame pins. Historical original replay retains its existing frozen source proof.
 
@@ -121,7 +121,12 @@ history_evidence=<binding>)`; it never resubmits. The JSON bundle is:
 
 Each observation contains the actual unchanged typed MCP host reply. Tool names
 are the installed `mcp__codex_apps__openart_openart_account_get`,
-`..._creation_list`, and optional `..._creation_get`. History starts with an
+`..._creation_find` for a data-only lookup, and optional `..._creation_get`.
+Keep historical `..._creation_list` evidence intact. Never mix readers in a
+cursor chain. Use only the whole project with no folder, search, favorites,
+time or model filters. A null folder selects Uncategorized. Check the actual
+reply for filters as well as the request. For `creation_find` use `limit` of
+1 to 50 or omit it. History starts with an
 explicit frozen `projectId`; optional pages must follow its actual `nextCursor`
 chain through `hasMore: false`. The account UID and any workspace must match the
 retained original account; every page must retain that project and workspace.
@@ -133,6 +138,9 @@ incomplete pagination and ambiguity reject without changing the unknown original
 Timestamps, thumbnails, credit changes and output dimensions are insufficient.
 H3 has no native aspect-ratio control; generated-resource aspect ratio cannot
 supply one. Optional creation details must concern that same matched ID.
+Display thumbnails do not identify a source. A promotion interrupted after
+proof retention keeps the original ID reserved. Resume the retained history
+proof before handling any late or conflicting submission response.
 
 The existing attempt retains immutable `history-evidence.json` and
 `history-match-proof.json` before promotion, labels its receipt

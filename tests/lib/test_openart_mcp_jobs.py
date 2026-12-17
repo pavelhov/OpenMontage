@@ -434,7 +434,8 @@ def test_successful_fixture_archive_historical_lookup_and_tamper_rejection(fixtu
     with pytest.raises(ValueError,match='profile_not_ready'):mcp.load_profile(native['model'],native['mode'],require='qualified')
 
 
-@pytest.mark.parametrize('change', [None, 'missing_asset', 'wrong_bytes', 'wrong_binding_hash', 'wrong_review', 'duplicate_id'])
+@pytest.mark.parametrize('change', [None, 'missing_asset', 'wrong_bytes', 'wrong_binding_hash', 'wrong_review', 'duplicate_id',
+                                    'shared_current', 'shared_wrong_review', 'shared_wrong_role', 'shared_wrong_cast'])
 def test_capture_evidence_resolves_pathless_reference_binding_by_asset_id(tmp_path, monkeypatch, change):
     import base64
     from lib import production_request as prep
@@ -447,7 +448,24 @@ def test_capture_evidence_resolves_pathless_reference_binding_by_asset_id(tmp_pa
     contract={'assets':[asset],'shots':[]}
     reference={key:copy.deepcopy(asset[key]) for key in ('id','role','cast_ids','sha256')}
     reference['review_sha256']=review_digest(review)
-    if change=='missing_asset':contract['assets']=[]
+    if change and change.startswith('shared_'):
+        from lib import production_boards as boards
+        aid = asset['id']
+        current = dict(review, review_id='current-start', story_revision='r1',
+                       subject_sha256=asset['sha256'], predicates=[])
+        shots = [{'shot_id': sid, 'roles': [{'asset_id': aid, 'role': role}]}
+                 for sid, role in [('previous', 'end_frame'), ('one', 'start_frame')]]
+        pack = {'specification': {'shots': shots}, 'story_revision': 'r1',
+                'board_bindings': {aid: {'path': 'identity.png', 'sha256': asset['sha256']}},
+                'observations': [{'asset_id': aid, 'roles': ['start_frame'], 'review': current}]}
+        (root / boards.ARTIFACT).touch()
+        monkeypatch.setattr(boards, 'load_board_pack', lambda root: pack)
+        reference['role'] = 'end_frame' if change == 'shared_wrong_role' else 'start_frame'
+        if change != 'shared_wrong_review':
+            reference['review_sha256'] = review_digest(current)
+        if change == 'shared_wrong_cast':
+            reference['cast_ids'] = ['foreign']
+    elif change=='missing_asset':contract['assets']=[]
     elif change=='duplicate_id':contract['assets'].append(copy.deepcopy(asset))
     elif change=='wrong_bytes':image.write_bytes(b'changed')
     elif change=='wrong_binding_hash':reference['sha256']='f'*64
@@ -461,7 +479,7 @@ def test_capture_evidence_resolves_pathless_reference_binding_by_asset_id(tmp_pa
                'scope':{'evidence':{'path':'creator-approval.txt'}}}
     inputs={'compiled_request_id':'one','preparation_review_id':'one'}
     assert set(reference)=={'id','role','cast_ids','sha256','review_sha256'} and 'path' not in reference
-    if change:
+    if change not in (None, 'shared_current'):
         with pytest.raises(mcp.OpenArtMCPError,match='source reference'):
             jobs._capture_evidence(root,inputs,{'input_assets':[]},authority)
         assert not (root/'openart_mcp').exists()
@@ -692,7 +710,7 @@ def test_history_unique_complete_H3_flat_input_adopts_once_with_explicit_provena
 
 @pytest.mark.parametrize('mutation', ['account', 'workspace', 'project', 'model', 'mode', 'prompt', 'duration', 'resolution',
     'expansion', 'count', 'source_url', 'source_id', 'input_images', 'missing_input', 'missing_duration', 'missing_expansion',
-    'missing_count', 'ambiguous', 'truncated', 'skipped_first_page', 'wrong_filter', 'frozen', 'request', 'reused', 'get_id', 'get_model', 'hash', 'row_conflict'])
+    'missing_count', 'ambiguous', 'truncated', 'skipped_first_page', 'wrong_filter', 'favorite', 'dangling_cursor', 'frozen', 'request', 'reused', 'get_id', 'get_model', 'hash', 'row_conflict'])
 def test_history_missing_ambiguous_foreign_or_incomplete_evidence_never_adopts(fixture_observations, tmp_path, mutation):
     root, state, evidence, observe = history_original(tmp_path)
     history = evidence['history']['result']['structuredContent']; row = history['items'][0]
@@ -713,6 +731,8 @@ def test_history_missing_ambiguous_foreign_or_incomplete_evidence_never_adopts(f
         other = copy.deepcopy(row); other['input']['duration'] = 6; history['items'].append(other)
     elif mutation == 'truncated': history.update(hasMore=True, nextCursor='SYNTHETIC-next')
     elif mutation == 'skipped_first_page': evidence['history']['arguments']['cursor'] = 'SYNTHETIC-last-page'
+    elif mutation == 'favorite': evidence['history']['arguments']['favorite'] = True
+    elif mutation == 'dangling_cursor': history['nextCursor'] = 'unread'
     elif mutation == 'wrong_filter': evidence['history']['arguments']['mediaType'] = 'image'
     elif mutation in {'frozen', 'request'}: evidence[mutation+'_sha256'] = '0'*64
     elif mutation == 'reused':
@@ -755,7 +775,7 @@ def test_history_proof_survives_promotion_crash_and_external_receipt_loss(fixtur
     assert len([e for e in jobs._load(root, 'one')['events'] if e['kind'] == 'begin_consumed_before_handoff']) == 1
 
 
-@pytest.mark.parametrize('mutation', ['wrong_cursor', 'wrong_project', 'wrong_workspace', 'cycle', 'duplicate_page', 'still_truncated', 'late_ambiguity'])
+@pytest.mark.parametrize('mutation', ['wrong_cursor', 'filtered_page', 'wrong_project', 'wrong_workspace', 'cycle', 'duplicate_page', 'still_truncated', 'late_ambiguity'])
 def test_history_pagination_rejects_broken_or_ambiguous_chain(fixture_observations, tmp_path, mutation):
     root, _, evidence, observe = history_original(tmp_path)
     first = evidence['history']['result']['structuredContent']; row = copy.deepcopy(first['items'][0])
@@ -764,6 +784,7 @@ def test_history_pagination_rejects_broken_or_ambiguous_chain(fixture_observatio
     observation = observe('creation_list', {'projectId': first['projectId'], 'cursor': 'SYNTHETIC-next'}, page)
     evidence['history_pages'] = [observation]
     if mutation == 'wrong_cursor': observation['arguments']['cursor'] = 'SYNTHETIC-wrong'
+    elif mutation == 'filtered_page': observation['arguments']['favorite'] = True
     elif mutation == 'wrong_project': page['projectId'] = 'SYNTHETIC-wrong'
     elif mutation == 'wrong_workspace': page['workspace'] = {'id': 'SYNTHETIC-wrong'}
     elif mutation == 'duplicate_page': observation['result']['structuredContent'] = copy.deepcopy(first)
@@ -809,14 +830,14 @@ def test_history_exact_but_pre_begin_creation_cannot_be_adopted(fixture_observat
     assert retained_bytes(root) == before and jobs.attempt_state(root, 'one')['history_id'] is None
 
 
-@pytest.mark.parametrize('missing', ['duration', 'promptExpansionMode', 'videoCount', 'input', 'source_id', 'historyId', 'model', 'mode'])
+@pytest.mark.parametrize('missing', ['duration', 'promptExpansionMode', 'videoCount', 'input', 'source_id', 'historyId', 'model', 'mode', 'mediaType', 'sourceType'])
 def test_history_compatible_incomplete_other_original_stays_ambiguous(fixture_observations, tmp_path, missing):
     root, _, evidence, _ = history_original(tmp_path)
     rows = evidence['history']['result']['structuredContent']['items']
     second = copy.deepcopy(rows[0]); second.update(id='SYNTHETIC-second-resource', historyId='SYNTHETIC-possible-second')
     if missing == 'input': second.pop('input')
     elif missing == 'source_id': second['input']['startFrame'].pop('id')
-    elif missing in {'historyId', 'model', 'mode'}: second.pop(missing)
+    elif missing in {'historyId', 'model', 'mode', 'mediaType', 'sourceType'}: second.pop(missing)
     else: second['input'].pop(missing)
     rows.append(second)
     binding = save_history(root, evidence); before = retained_bytes(root)
@@ -836,3 +857,151 @@ def test_history_known_contradiction_excludes_other_creation_without_using_time_
     rows.append(second)
     binding = save_history(root, evidence)
     assert jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)['history_id'] == 'SYNTHETIC-original'
+
+
+def test_data_only_history_allows_display_metadata_and_replays(fixture_observations, tmp_path):
+    root, _, evidence, observe = history_original(tmp_path)
+    first = evidence['history']
+    first['tool_name'] = 'mcp__codex_apps__openart_openart_creation_find'
+    first['arguments']['limit'] = 50
+    page = first['result']['structuredContent']
+    row = page['items'].pop()
+    row['inputImages'][0]['thumbnailUrl'] = 'https://fixture.invalid/source-thumbnail.png'
+    page.update(hasMore=True, nextCursor='SYNTHETIC-next')
+    evidence['history_pages'] = [observe('creation_find',
+        {'projectId': page['projectId'], 'cursor': 'SYNTHETIC-next'},
+        {'projectId': page['projectId'], 'hasMore': False, 'items': [row]})]
+    binding = save_history(root, evidence)
+    for _ in range(2):
+        result = jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)
+        assert result['history_id'] == row['historyId']
+    assert len([e for e in jobs._load(root, 'one')['events'] if e['kind'] == 'same_original_history_matched']) == 1
+
+
+@pytest.mark.parametrize('field,value', [('favorite', True), ('folderId', None), ('query', 'SYNTHETIC'),
+    ('model', 'SYNTHETIC'), ('labelId', 'SYNTHETIC'), ('tool', 'image-to-video')])
+def test_response_only_filter_on_later_history_page_rejects(fixture_observations, tmp_path, field, value):
+    root, _, evidence, observe = history_original(tmp_path)
+    page = evidence['history']['result']['structuredContent']
+    page.update(hasMore=True, nextCursor='SYNTHETIC-next')
+    evidence['history_pages'] = [observe('creation_list',
+        {'projectId': page['projectId'], 'cursor': 'SYNTHETIC-next'},
+        {'projectId': page['projectId'], 'hasMore': False, 'items': [], field: value})]
+    binding = save_history(root, evidence)
+    before = retained_bytes(root)
+    with pytest.raises(mcp.OpenArtMCPError, match='original_binding_unavailable'):
+        jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)
+    assert retained_bytes(root) == before
+
+
+@pytest.mark.parametrize('field', ['model', 'prompt', 'duration', 'source_id', 'thumbnail', 'empty_frames', 'video_frame'])
+def test_inconclusive_metadata_does_not_exclude_competing_history(fixture_observations, tmp_path, field):
+    root, _, evidence, _ = history_original(tmp_path)
+    rows = evidence['history']['result']['structuredContent']['items']
+    other = copy.deepcopy(rows[0])
+    other.update(id='SYNTHETIC-other', historyId='SYNTHETIC-possible')
+    if field == 'duration': other['input']['duration'] = None
+    elif field == 'source_id': other['input']['startFrame']['id'] = ''
+    elif field == 'thumbnail': other['inputImages'][0]['thumbnailUrl'] = 'https://fixture.invalid/a.png'
+    elif field == 'empty_frames': other['inputImages'] = []
+    elif field == 'video_frame': other['inputImages'][0]['mediaType'] = 'video'
+    else: other[field] = None
+    rows.append(other)
+    binding = save_history(root, evidence)
+    before = retained_bytes(root)
+    with pytest.raises(mcp.OpenArtMCPError, match='original_binding_unavailable'):
+        jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)
+    assert retained_bytes(root) == before
+
+
+@pytest.mark.parametrize('interrupted_write', ['history-match-proof.json', 'state.json'])
+def test_pending_history_proof_holds_both_late_reply_and_second_attempt(
+        fixture_observations, tmp_path, monkeypatch, interrupted_write):
+    root, _, evidence, _ = history_original(tmp_path)
+    duplicate_consumed_fixture(root)
+    binding = save_history(root, evidence)
+    write = jobs._write
+    def simulate_disk_full(path, data):
+        if path.name == interrupted_write:
+            raise OSError('SYNTHETIC disk full')
+        write(path, data)
+    with monkeypatch.context() as crash:
+        crash.setattr(jobs, '_write', simulate_disk_full)
+        with pytest.raises(OSError):
+            jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)
+    before = retained_bytes(root)
+    with pytest.raises(mcp.OpenArtMCPError, match='receipt_exists'):
+        jobs.receive(root, 'one', outcome={'historyId': 'SYNTHETIC-conflict'})
+    with pytest.raises(mcp.OpenArtMCPError, match='original_history_reused'):
+        jobs.receive(root, 'two', outcome={'historyId': 'SYNTHETIC-original'})
+    assert retained_bytes(root) == before
+    assert jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'],
+                                history_evidence=binding)['history_id'] == 'SYNTHETIC-original'
+
+
+def test_accepted_legacy_history_keeps_its_exact_reader_without_migration(fixture_observations, tmp_path):
+    root, _, evidence, _ = history_original(tmp_path)
+    binding = save_history(root, evidence)
+    jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'], history_evidence=binding)
+    state = jobs._load(root, 'one')
+    proof_path = jobs._path(root, 'one').parent / 'history-match-proof.json'
+    proof = jobs._read(proof_path)
+    assert proof['version'] == '1.1'
+    # Recreate a synthetic pre-upgrade retained record with unknown reply metadata.
+    evidence['history']['result']['structuredContent']['legacyDisplayField'] = 'SYNTHETIC'
+    proof.update(version='1.0', evidence=evidence, evidence_sha256=mcp.digest(evidence))
+    jobs._write(proof_path, proof)
+    state['history_match_proof_sha256'] = mcp.digest(proof)
+    jobs._save(root, 'one', state)
+    binding = save_history(root, evidence)
+    before = retained_bytes(root)
+    assert jobs.resume_original(root, 'one', request_sha256=evidence['request_sha256'],
+                                history_evidence=binding)['history_id'] == 'SYNTHETIC-original'
+    assert retained_bytes(root) == before
+    with pytest.raises(mcp.OpenArtMCPError, match='unsupported project history'):
+        jobs._history_match(root, state, evidence)
+
+
+@pytest.mark.parametrize('mutation', ['valid', 'truncated', 'ambiguous', 'prompt', 'leading', 'metadata',
+                                      'unknown_key', 'wrong_url', 'changed_source', 'changed_duration'])
+def test_swift_history_saved_png_and_single_terminal_lf(fixture_observations, tmp_path, mutation):
+    import base64
+    root, state, evidence, _ = history_original(tmp_path)
+    source = root/'start.png'
+    source.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII='))
+    native = state['frozen']['native']
+    native['model'] = native['body']['model'] = 'minimax-h3-swift'
+    native['input_assets'][0].update(source_path=str(source), source_sha256=jobs._sha(source))
+    params = native['body']['params']
+    params['startFrame']['label'] = '0.png'
+    params['prompt'] += '\n'
+    state['begin_envelope']['arguments'] = copy.deepcopy(native['body'])
+    state['frozen_sha256'] = evidence['frozen_sha256'] = mcp.digest(state['frozen'])
+    state['events'][0]['envelope_sha256'] = evidence['begin_envelope_sha256'] = mcp.digest(state['begin_envelope'])
+    jobs._save(root, 'one', state)
+    page = evidence['history']['result']['structuredContent']
+    row = page['items'][0]
+    saved = row['input'] = copy.deepcopy(params)
+    row['model'] = native['model']
+    saved['prompt'] = row['prompt'] = params['prompt'][:-1]
+    saved['startFrame']['metadata'] = dict(media_type='image', format='png', width=1, height=1,
+                                          file_size_bytes=source.stat().st_size)
+    if mutation == 'truncated': page.update(hasMore=True, nextCursor='cursor')
+    if mutation == 'ambiguous': page['items'].append(dict(row, historyId='another'))
+    if mutation == 'prompt': saved['prompt'] += ' '
+    if mutation == 'leading': saved['prompt'] = ' ' + saved['prompt']
+    if mutation == 'metadata': saved['startFrame']['metadata']['width'] = 2
+    if mutation == 'unknown_key': saved['startFrame']['extra'] = True
+    if mutation == 'wrong_url': saved['startFrame']['url'] += '/wrong'
+    if mutation == 'changed_source': source.write_bytes(source.read_bytes() + b'!')
+    if mutation == 'changed_duration': saved['duration'] += 1
+    binding = save_history(root,evidence)
+    if mutation != 'valid':
+        with pytest.raises(ValueError):
+            jobs.resume_original(root,'one',request_sha256=evidence['request_sha256'],history_evidence=binding)
+        assert jobs._load(root,'one')['status'] == 'uncertain'
+        return
+    result = jobs.resume_original(root,'one',request_sha256=evidence['request_sha256'],history_evidence=binding)
+    assert result['history_id'] == 'SYNTHETIC-original'
+    assert jobs._load(root,'one')['frozen'] == state['frozen']
+    assert jobs._read(jobs._path(root,'one').parent/'history-evidence.json') == evidence

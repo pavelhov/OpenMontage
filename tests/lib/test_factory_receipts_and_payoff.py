@@ -479,6 +479,31 @@ def reserve_overlap_board(root, slot):
     return boards.reserve_board_image(root, slot, scope_id=scope['id'], call_id='synthetic-' + slot, images=images)
 
 
+def test_unanswered_native_image_yields_to_independent_board_and_pending_motion(lifecycle):
+    root, _ = pending_openart_with_boards(lifecycle)
+    reserve_overlap_board(root, 'future1')
+    first = execution.advance(root)
+    assert first['host_envelope']['call_id'] == 'synthetic-future1'
+
+    action = execution.next_production_action(root)
+    assert (action['kind'], action['subject']) == ('prepare_board_image', 'later1')
+    reserve_overlap_board(root, 'later1')
+    second = execution.advance(root)
+    assert second['host_envelope']['call_id'] == 'synthetic-later1'
+    execution.complete_action(root, second['action'], outcome={
+        'host_receipt': host_receipt(root, second['host_envelope'], name='later-reply')})
+    assert 'later1' in boards.load_board_pack(root)['board_bindings']
+    assert execution.next_production_action(root)['kind'] == 'poll_openart_original'
+    assert images.image_call_status(root, 'synthetic-future1')['state'] == 'submitted'
+
+    # The first callback can deliver its authentic late reply while a different
+    # action is preferred, without issuing another envelope or counting a retry.
+    execution.complete_action(root, first['action'], outcome={
+        'host_receipt': host_receipt(root, first['host_envelope'], name='late-first-reply')})
+    assert images.image_call_status(root, 'synthetic-future1')['state'] == 'imported'
+    assert images.image_usage(root)['total'] == 2
+
+
 def test_accepted_pending_original_and_explicit_board_scopes_keep_counts_and_refresh_status(lifecycle):
     root, jobs = pending_openart_with_boards(lifecycle)
     original = jobs.frozen_request(root, 'accepted-original')

@@ -383,6 +383,8 @@ def _image_envelope(root, data):
                 or definition != _standing_image_definition(root, policy, check_first_pass_capacity=False)):
             raise ValueError('standing image envelope differs from actual current run authority')
         return retained
+    if _ex()._replacement_only(root):
+        raise ValueError('prior replacement requires a standing image envelope')
     try:
         evidence = _read(evidence_path)
     except ValueError as exc:
@@ -410,7 +412,14 @@ def _standing_image_definition(root, policy, *, check_first_pass_capacity=True, 
     if not pack.get('package_binding'):
         raise StandingSetupRequired('standing image run needs exact retained authored package')
     usage = image_usage(root)
-    counted_slots = {row['slot_id'] for row in usage['occurrences'] if row['counted']}
+    from lib import prior_image_usage
+    mixed = prior_image_usage.validate_replacement_specification(root, pack['specification'])
+    if mixed:
+        command = _bound_document(root, policy['activation_basis']['run_command'], 'run command')
+        if command.get('image_start_review') != 'current_bytes_v1':
+            raise StandingSetupRequired('replacement requires current-byte starting image review')
+    counted_slots = {row['slot_id'] for row in usage['occurrences']
+        if row['counted'] and not row.get('replacement_eligible')}
     # Upstream reuse slots bind actual selected outgoing frames; never image work.
     image_nodes = [node for node in pack['specification']['image_nodes'] if 'upstream_source' not in node]
     current = boards._bindings_current(root, pack, [node['slot_id'] for node in image_nodes])
@@ -435,6 +444,10 @@ def _standing_image_definition(root, policy, *, check_first_pass_capacity=True, 
             or any(type(transfer.get(key)) is not int or transfer[key] < 1
                 for key in ('max_files', 'max_file_bytes', 'max_batch_bytes', 'max_batches'))):
         raise StandingSetupRequired('standing native transfer needs exact roles and positive file/batch limits')
+    if mixed and check_first_pass_capacity:
+        batches = sum(bool(row.get('source_batch')) for row in usage['occurrences'])
+        if batches + sum(bool(node.get('reference_ids')) for node in missing) > transfer['max_batches']:
+            raise StandingSetupRequired('prior and replacement native source batches exceed allowance')
     for source in inventory:
         _validate_standing_source_role(source, transfer, NATIVE_ROUTE)
         if source.get('source_slot_id'):
@@ -442,10 +455,14 @@ def _standing_image_definition(root, policy, *, check_first_pass_capacity=True, 
                 raise StandingSetupRequired('run-generated native image source transfer not authorized')
         elif source['sha256'] not in setup['approved_source_sha256']:
             raise StandingSetupRequired('native image original hash exceeds standing source inventory')
-    return prepare_native_image_envelope(root, packet=pack['preboard_packet'], board_plan=pack['package_binding'],
+    definition = prepare_native_image_envelope(root, packet=pack['preboard_packet'], board_plan=pack['package_binding'],
         templates=templates, source_inventory=inventory, image_allowance=terms['image_allowance'],
         allowed_image_routes=terms['allowed_image_routes'],
         _check_reference_limits=check_first_pass_capacity)
+    if mixed:
+        definition['prior_image_usage_sha256'] = next(row['inventory_digest']
+            for row in usage['occurrences'] if row.get('replacement_eligible'))
+    return definition
 
 
 def activate_standing_image_envelope(project_dir):
@@ -490,10 +507,12 @@ def _standing_native_transfer(root, retained, packet, *, exclude_call_id=None):
         total += size
     if len(packet['references']) > term['max_files'] or total > term['max_batch_bytes']:
         raise StandingSetupRequired('native transfer exceeds approved batch limit')
-    counted = {r['call_id'] for r in image_usage(root)['occurrences'] if r['counted']}
+    usage = image_usage(root)['occurrences']
+    prior_batches = sum(bool(r.get('source_batch')) for r in usage)
+    counted = {r['call_id'] for r in usage if r['counted']}
     source_calls = [r for r in _load(root)['calls'] if r['call_id'] in counted
         and r['call_id'] != exclude_call_id and r['route'] == NATIVE_ROUTE and r['packet'].get('references')]
-    if packet['references'] and len(source_calls) >= term['max_batches']:
+    if packet['references'] and prior_batches + len(source_calls) >= term['max_batches']:
         raise StandingSetupRequired('native source batch allowance exhausted')
 
 
@@ -690,7 +709,7 @@ def image_usage(project_dir):
     Missing original result counts conservatively. No status/collection operation
     adds an occurrence; motion journals are deliberately excluded.
     """
-    root, _ = _root(project_dir)
+    root, marker = _root(project_dir)
     occurrences = {}
     for call in _load(root)['calls']:
         occurrences[call['call_id']] = {'call_id':call['call_id'],'slot_id':call['slot_id'],
@@ -715,6 +734,11 @@ def image_usage(project_dir):
             'allowance_scope_id':scope.get('image_allowance_scope_id'),
             'state':'never_submitted' if never_submitted else state,
             'counted':not never_submitted}
+    from lib import prior_image_usage
+    for previous in prior_image_usage.occurrences(root, marker):
+        if previous['call_id'] in occurrences:
+            raise ValueError('prior usage collides with journal')
+        occurrences[previous['call_id']] = previous
     rows = list(occurrences.values())
     return {'total':sum(row['counted'] for row in rows), 'occurrences':rows,
         'unresolved_originals':[row['call_id'] for row in rows if row['counted'] and row['state'] in PENDING],
@@ -748,10 +772,18 @@ def _admission(root, scope, slot_id, route, *, exclude_call_id=None):
     if (not isinstance(routes,list) or not routes or set(routes)-{NATIVE_ROUTE,'grok_cli'}
             or route not in routes):
         raise ValueError('image route is outside the approved supported routes')
-    rows = [r for r in image_usage(root)['occurrences'] if r['counted'] and r['call_id'] != exclude_call_id]
+    rows = [r for r in image_usage(root)['occurrences'] if r['counted']
+        and (r['state'] == 'historical_output' or r['call_id'] != exclude_call_id)]
     binding = scope.get('derived_from_image_envelope')
+    eligible = {r['slot_id'] for r in rows if r.get('replacement_eligible')}
+    if eligible:
+        from lib.production_autonomy import standing_image_start_review
+        if (slot_id not in eligible or route != NATIVE_ROUTE or not binding
+                or binding.get('slot_id') != slot_id or scope.get('board_correction_intent')
+                or not standing_image_start_review(root)):
+            raise ValueError('outside exact prior replacement scope or standing review authority')
     if (binding and route == NATIVE_ROUTE and not scope.get('board_correction_intent')
-            and any(r['slot_id']==slot_id for r in rows)):
+            and any(r['slot_id']==slot_id and not r.get('replacement_eligible') for r in rows)):
         raise ValueError('native image envelope slot allowance exhausted')
     if any(r['slot_id'] == slot_id and r['state'] in PENDING for r in rows):
         raise ValueError('an uncertain or pending original image blocks replacement')
@@ -775,6 +807,8 @@ def check_grok_image_admission(project_dir, *, scope, shot_id, request_sha256):
     No shared approval artifact means unchanged legacy bootstrap behavior.
     """
     root, _ = _root(project_dir)
+    from lib.private_trial_gate import intercept
+    intercept(root, 'grok_still')
     available = _read(root/'production_scopes.json').get('scopes',[])
     shared = [s for s in available if s.get('phase') == 'image' and 'image_allowance' in s]
     if not shared:
@@ -855,26 +889,43 @@ def reserve_native_image(project_dir, packet, slot_id, arguments, *, output_path
         return {k:copy.deepcopy(v) for k,v in call.items() if k not in {'host_arguments','packet'}}
 
 
+def _native_original(root, call_id):
+    value = _load(root); call = _call(value,call_id)
+    if call['state'] != 'reserved' or 'submitted_arguments' in call:
+        raise ValueError('native image invocation envelope already emitted or call closed')
+    validate_image_reference_count(call['slot_id'], call['host_arguments'].get('referenced_image_paths', []))
+    _validate_packet(root,call['packet'])
+    scope = _scope(root,call['scope_id'])
+    if digest(scope) != call['scope_sha256']:
+        raise ValueError('native image approval changed after reservation')
+    if scope.get('derived_from_image_envelope'):
+        retained = _image_envelope(root, _read(root / 'production_scopes.json'))
+        _standing_native_transfer(root, retained, call['packet'], exclude_call_id=call_id)
+    if call.get('replaces_host_exception'):
+        raise ValueError('historical native exception successor is retained only; it is never dispatched')
+    _validate_derived_image_scope(root,scope,call['packet'],call['slot_id'],call['host_arguments'],call['output_path'])
+    _admission(root,scope,call['slot_id'],NATIVE_ROUTE,exclude_call_id=call_id)
+    arguments = copy.deepcopy(call['host_arguments'])
+    return value, call, scope, arguments
+
+
 def begin_native_image(project_dir, call_id):
     """Emit one real host-call envelope. Re-entry never emits another invocation."""
     root,_ = _root(project_dir)
+    from lib.private_trial_gate import intercept
+    def inspect_locked(inspect):
+        with _ex()._lock(root):
+            _, call, scope, arguments = _native_original(root, call_id)
+            arguments = _native_arguments(call['packet'], arguments)
+            for path in arguments.get('referenced_image_paths', []):
+                if not any(_ex()._inside(ref['path'], root) == Path(path)
+                           and ref['sha256'] == file_sha256(path) for ref in call['packet']['references']):
+                    raise ValueError('reference bytes changed before inspection')
+            inspect(root, 'native_still', call_id, scope, arguments)
+
+    intercept(root, 'native_still', inspect_locked=inspect_locked)
     with _ex()._lock(root):
-        value = _load(root); call = _call(value,call_id)
-        if call['state'] != 'reserved' or 'submitted_arguments' in call:
-            raise ValueError('native image invocation envelope already emitted or call closed')
-        validate_image_reference_count(call['slot_id'], call['host_arguments'].get('referenced_image_paths', []))
-        _validate_packet(root,call['packet'])
-        scope = _scope(root,call['scope_id'])
-        if digest(scope) != call['scope_sha256']:
-            raise ValueError('native image approval changed after reservation')
-        if scope.get('derived_from_image_envelope'):
-            retained = _image_envelope(root, _read(root / 'production_scopes.json'))
-            _standing_native_transfer(root, retained, call['packet'], exclude_call_id=call_id)
-        if call.get('replaces_host_exception'):
-            raise ValueError('historical native exception successor is retained only; it is never dispatched')
-        _validate_derived_image_scope(root,scope,call['packet'],call['slot_id'],call['host_arguments'],call['output_path'])
-        _admission(root,scope,call['slot_id'],NATIVE_ROUTE,exclude_call_id=call_id)
-        arguments = copy.deepcopy(call['host_arguments'])
+        value, call, scope, arguments = _native_original(root, call_id)
         snapshots = root/'production_images'/call_id/'inputs'
         if arguments.get('referenced_image_paths'):
             snapshots.mkdir(parents=True,exist_ok=True)
@@ -1126,6 +1177,8 @@ def prepare_policy_fallback_image(project_dir, call_id, *, account):
     from lib import production_autonomy as autonomy, production_boards as boards
     from lib import openart_mcp as mcp, openart_mcp_jobs as jobs
     root, marker = _root(project_dir)
+    from lib.private_trial_gate import intercept
+    intercept(root, 'fallback_still')
     with _ex()._lock(root):
         standing = autonomy.standing_image_policy_fallback(root)
         if standing is None:
@@ -1149,7 +1202,10 @@ def prepare_policy_fallback_image(project_dir, call_id, *, account):
                 or original['submitted_arguments'].get('prompt') != original['host_arguments'].get('prompt')):
             raise ValueError('policy-denied original no longer matches its retained current request')
         limit = effective_image_allowance(root, scope=scope)
-        used = image_usage(root)['total']
+        usage = image_usage(root)
+        if any(r.get('replacement_eligible') for r in usage['occurrences']):
+            raise ValueError('prior replacement slots permit no policy fallback')
+        used = usage['total']
         if type(limit) is not int or used >= limit:
             raise ValueError('approved episode image allowance exhausted')
         sources = [str(_ex()._inside(p, root)) for p in original['host_arguments'].get('referenced_image_paths', [])]

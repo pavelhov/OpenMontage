@@ -707,14 +707,19 @@ def _validate_shot_contract(
         errors.append(f"shots.{shot_id}.endpoint_completion: completed endpoint required")
     if not set(shot["required_visible_speakers"]).issubset(shot["cast_ids"]):
         errors.append(f"shots.{shot_id}.required_visible_speakers: speaker missing from cast_ids")
+    # In a shootable factory plan, cast_names also declares voice-only speakers.
+    # Adding those speakers to the shot cast would incorrectly require them on screen.
+    named_voices = contract["cast_names"] if report_only and contract.get("prompt_compiler") == "shootable_v1" else {}
     visible_dialogue = set()
     for line in shot["dialogue"]:
-        if line["speaker_id"] not in shot["cast_ids"]:
+        speaker_id = line["speaker_id"]
+        voice_only = line["source"] == "offscreen" and speaker_id in named_voices
+        if speaker_id not in shot["cast_ids"] and not voice_only:
             errors.append(f"shots.{shot_id}.dialogue: undeclared speaker")
         if not (line["start_seconds"] < line["end_seconds"] <= shot["duration_seconds"]):
             errors.append(f"shots.{shot_id}.dialogue: invalid timing")
         if line["source"] == "visible":
-            visible_dialogue.add(line["speaker_id"])
+            visible_dialogue.add(speaker_id)
     if visible_dialogue != set(shot["required_visible_speakers"]):
         errors.append(f"shots.{shot_id}.required_visible_speakers: inconsistent visible dialogue coverage")
     transition = shot["transition"]

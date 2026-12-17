@@ -79,7 +79,7 @@ def test_source_batch_successor_rejects_unrelated_expansion_or_dropped_protectio
     assert file_bytes(tmp_path) == before
 
 
-@pytest.mark.parametrize('limit', [0, -1, True, 1, 3, 36.0])
+@pytest.mark.parametrize('limit', [0, -1, True, 1, 3, 36.0, None])
 def test_source_batch_successor_never_resets_or_reduces_allowance(tmp_path, limit):
     kwargs = standing_fixture(tmp_path)
     activation = pa.activate_standing_run(tmp_path, **kwargs)
@@ -88,6 +88,21 @@ def test_source_batch_successor_never_resets_or_reduces_allowance(tmp_path, limi
     with pytest.raises(pa.StandingSetupRequired):
         amend(tmp_path, activation, kwargs['standing_setup'], candidate)
     assert file_bytes(tmp_path) == before
+
+
+def test_uncapped_mcp_limit_is_explicit_and_survives_unrelated_attempt_allowance():
+    before = {'source_transfer': [{'provider': 'openart_mcp', 'account': 'fixture', 'max_batches': None}],
+        'caps': {'max_total_attempts': 3, 'max_attempts_per_shot': 1}}
+    after = copy.deepcopy(before)
+    after['caps']['max_total_attempts'] = 4
+    assert pa._standing_allowance_changes(before, after) == [
+        {'field': 'caps.max_total_attempts', 'before': 3, 'after': 4}]
+    after['source_transfer'][0]['max_batches'] = 100
+    with pytest.raises(pa.StandingSetupRequired, match='nondecreasing max_batches'):
+        pa._standing_allowance_changes(before, after)
+    after['source_transfer'][0].pop('max_batches')
+    with pytest.raises(pa.StandingSetupRequired, match='source transfer max_batches'):
+        pa._standing_allowance_changes(before, after)
 
 
 def test_source_batch_successor_exact_chain_rejects_stale_predecessor_and_policy(tmp_path):

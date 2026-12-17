@@ -1,5 +1,6 @@
 """Prospective factory seams with retained synthetic evidence; no provider calls."""
 import copy
+import base64
 import hashlib
 import json
 import re
@@ -69,6 +70,25 @@ def standing_fixture(root):
         'command': 'make_video', 'standing_setup_sha256': setup_binding['sha256']})
     return dict(policy=policy, baselines=baselines, standing_setup=setup_binding,
         run_command=command_binding, identity_id='fixture-identity')
+
+
+def test_standing_outgoing_only_reuse_needs_no_native_image_grant(tmp_path, monkeypatch):
+    from lib import production_boards as boards
+
+    kwargs = standing_fixture(tmp_path)  # No native image allowance.
+    pa.activate_standing_run(tmp_path, **kwargs)
+    active, *_ = pa.load_active_policy(tmp_path)
+    nodes = [{'slot_id': 'reuse', 'role': 'start_frame',
+              'upstream_source': {'shot_id': 'entry', 'role': 'outgoing_frame'}}]
+    (tmp_path / boards.ARTIFACT).touch()
+    monkeypatch.setattr(boards, 'load_board_pack', lambda root: {
+        'specification': {'image_nodes': nodes}, 'preboard_packet': None})
+    pa._validate_standing_basis(tmp_path, active, kwargs['baselines'])
+
+    # A mixed pack must still enforce authority, even if its packet is absent.
+    nodes.append({'slot_id': 'draw', 'role': 'start_frame'})
+    with pytest.raises(pa.StandingSetupRequired, match='native image account'):
+        pa._validate_standing_basis(tmp_path, active, kwargs['baselines'])
 
 
 def test_standing_activation_exact_replay_and_current_creator_bytes(tmp_path):
@@ -1765,6 +1785,9 @@ def test_motion_waiting_original_does_not_hold_independent_ready_shot(p, monkeyp
     monkeypatch.setattr(draft, 'first_cut_candidates', lambda _: [])
     monkeypatch.setattr(jobs, 'resume_original', lambda *a: {'request_sha256': 'a'*64,
         'next_action': {'action': 'poll_original', 'attempt_id': original['attempt_id']}})
+    # Pending poll actions bind the retained native state as well as the
+    # resume projection. This synthetic original has no provider journal.
+    monkeypatch.setattr(jobs, '_load', lambda root, aid: {'attempt_id': aid, 'frozen_sha256': 'b'*64})
     action = execution.next_production_action(p.root)
     assert action['kind'] == 'prepare_motion' and action['subject'] == 'interior'
     assert execution._attempts(p.root) == [original]
@@ -2045,7 +2068,9 @@ def upload_standing_fixture(root, *, provider, max_batches=1, uid_sha256=None):
         kwargs['policy']['providers'].append(spec); setup['providers'].append(copy.deepcopy(spec))
         setup['provider_accounts'][provider] = 'fixture-mcp-account'
         setup['source_transfer'].append(dict(setup['source_transfer'][0], provider=provider, account='fixture-mcp-account'))
-    for term in setup['source_transfer']: term['max_batches'] = max_batches
+    for term in setup['source_transfer']:
+        if max_batches is not None or term['provider'] == provider:
+            term['max_batches'] = max_batches
     kwargs['standing_setup'] = creator_fixture(root, 'standing', setup)
     command = json.loads((root / kwargs['run_command']['path']).read_text()); command.pop('authorization')
     command['standing_setup_sha256'] = kwargs['standing_setup']['sha256']
@@ -2150,16 +2175,26 @@ def retryable_upload_fixture(root, max_batches=2, *, error_kind='http_send'):
     message = ('tool call error: tool call failed for `codex_apps/openart.openart_upload_import`'
         '\n\nCaused by:\n    Transport closed' if error_kind == 'closed' else
         'Transport send error: Client error: HTTP request failed: error sending request for url (https://chatgpt.com/backend-api/ps/mcp)')
-    if error_kind == 'openai_files':
-        message = (f'tool call error: failed to upload `{upload["arguments"]["files"][0]}` for `files[0]`: '
+    actual_args = dict(upload['arguments'])
+    if error_kind == 'manifest_openai_files':
+        actual_args['files'] = args['files']
+    if error_kind in {'openai_files', 'manifest_openai_files'}:
+        message = (f'tool call error: failed to upload `{actual_args["files"][0]}` for `files[0]`: '
             'failed to send OpenAI file request to https://chatgpt.com/backend-api/files: '
             'error sending request for url (https://chatgpt.com/backend-api/files)')
     error = write(root, 'notes/SYNTHETIC-upload-send-error.json', {'tool_name': upload['tool'],
-        'arguments': upload['arguments'], 'result': {'isError': True, 'content': [{'type':'text', 'text':message}]}})
+        'arguments': actual_args, 'result': {'isError': True, 'content': [{'type':'text', 'text':message}]}})
+    if error_kind == 'manifest_openai_files':
+        data = base64.b64encode(Path(args['files'][0]).read_bytes()).decode('ascii')
+        event = {'timestamp': '2000-01-01T00:00:00Z', 'type': 'response_item', 'payload': {
+            'type': 'message', 'role': 'user', 'id': 'synthetic-bound-attachment', 'content': [
+                {'type': 'input_text', 'text': f'<image name=[Image #1] path="{args["files"][0]}">'},
+                {'type': 'input_image', 'image_url': 'data:image/svg+xml;base64,' + data}]}}
+        error['chat_attachment_event'] = write(root, 'notes/SYNTHETIC-chat-attachment.json', event)
     return args, upload, error
 
 
-@pytest.mark.parametrize('error_kind', ['http_send', 'closed', 'openai_files'])
+@pytest.mark.parametrize('error_kind', ['http_send', 'closed', 'openai_files', 'manifest_openai_files'])
 def test_upload_transport_retry_reserves_same_envelope_once_and_counts_allowance(tmp_path, fixture_observations, error_kind):
     from lib import openart_mcp_jobs as jobs
     root = tmp_path / 'retry-upload'; args, upload, error = retryable_upload_fixture(root, error_kind=error_kind)
@@ -2188,6 +2223,62 @@ def test_upload_transport_retry_reserves_same_envelope_once_and_counts_allowance
         account_binding=mcp.account_summary(), openart_project_id=args['openart_project_id'])
     assert bound['upload_id'] == 'SYNTHETIC-retry-ref'
     assert not list((root/'openart_mcp/attempts').glob('*'))
+
+
+@pytest.mark.parametrize('initial_limit', [None, 1])
+def test_uncapped_mcp_uploads_keep_exact_sources_and_retry_provenance(tmp_path, fixture_observations, initial_limit):
+    from lib import openart_mcp_jobs as jobs
+
+    root = tmp_path / 'uncapped-upload'
+    args, upload, error = retryable_upload_fixture(root, max_batches=initial_limit)
+    batch_path = root / 'openart_mcp/uploads' / (upload['upload_id'] + '.json')
+    original = json.loads(batch_path.read_text())
+    next_args = dict(args, files=[str(root / 'assets/end.svg')])
+    policy, policy_sha, _ = pa.require_active_policy(root)
+    if initial_limit is not None:
+        with pytest.raises(ValueError, match='batch allowance exhausted'):
+            jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=error)
+        with pytest.raises(pa.StandingSetupRequired, match='batch allowance exhausted'):
+            pa.derive_standing_upload_authority(root, **next_args)
+        assert json.loads(batch_path.read_text()) == original
+
+        setup = pa.effective_standing_setup(root, policy)
+        setup.pop('authorization')
+        next(t for t in setup['source_transfer'] if t['provider'] == 'openart_mcp')['max_batches'] = None
+        candidate = creator_fixture(root, 'uncapped-uploads', setup)
+        predecessor = policy['activation_basis']['standing_setup']
+        amendment = pa.amend_standing_source_max_batches(root, expected_policy_sha256=policy_sha,
+            expected_setup_sha256=predecessor['sha256'], standing_setup=candidate)
+        assert amendment['changes'] == [{
+            'provider': 'openart_mcp', 'account': 'fixture-mcp-account', 'before': 1, 'after': None}]
+        assert pa.require_active_policy(root)[1] == policy_sha
+        assert json.loads(batch_path.read_text()) == original
+
+    retried = jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=error)
+    assert retried['arguments'] == upload['arguments']
+    assert retried['source_transfer_invocation'] == 2
+    assert retried['generation_enabled'] is False
+    retained = json.loads(batch_path.read_text())
+    assert retained['frozen'] == original['frozen']
+    assert retained['transport_retry']['observed_error'] == error
+    with pytest.raises(ValueError, match='already reserved'):
+        jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=error)
+    receipt = jobs.record_upload_receipt(root, upload_id=upload['upload_id'], result={
+        'projectId': args['openart_project_id'], 'results': [{'fileId': 'fixture-file', 'status': 'SUCCESS',
+            'visualReference': {'id': 'fixture-uploaded-ref', 'type': 'image',
+                'url': 'https://fixture.invalid/source.svg', 'metadata': {}}}]})
+    assert receipt['source_transfer_invocation'] == 2
+    assert json.loads(batch_path.read_text())['result_provenance'] == 'actual_source_transport_retry'
+
+    with pytest.raises(pa.StandingSetupRequired, match='account/project'):
+        pa.derive_standing_upload_authority(root, **dict(next_args, openart_project_id='other-project'))
+    authority = pa.derive_standing_upload_authority(root, **next_args)
+    another = jobs.prepare_upload(root, files=next_args['files'],
+        billing_declaration={'upload_authorization_id': authority['upload_id']},
+        openart_project_id=args['openart_project_id'])
+    assert another['generation_enabled'] is False
+    assert pa._standing_upload_batch_count(root, 'openart_mcp') == 3
+    assert not list((root / 'openart_mcp/attempts').glob('*'))
 
 
 @pytest.mark.parametrize('error_kind', ['http_send', 'closed', 'openai_files'])
@@ -2311,6 +2402,42 @@ def test_upload_file_send_retry_rejects_unbound_or_denied_errors(tmp_path, fixtu
     with pytest.raises(ValueError, match='exact evidenced source-upload'):
         jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=error)
     assert file_bytes(root) == before
+    assert pa._standing_upload_batch_count(root, 'openart_mcp') == 1
+
+
+@pytest.mark.parametrize('defect', ['different_path_same_bytes', 'changed_bytes', 'different_project', 'policy',
+                                    'missing_event', 'different_attachment', 'assistant_event', 'later_event'])
+def test_attached_manifest_file_retry_requires_exact_source_and_file_error(tmp_path, fixture_observations, defect):
+    from lib import openart_mcp_jobs as jobs
+    root = tmp_path / 'attachment-retry'
+    args, upload, error = retryable_upload_fixture(root, error_kind='manifest_openai_files')
+    value = json.loads((root / error['path']).read_text())
+    source = Path(args['files'][0])
+    if defect == 'different_path_same_bytes':
+        other = source.with_name('other.svg')
+        other.write_bytes(source.read_bytes())
+        value['arguments']['files'] = [str(other)]
+        msg = value['result']['content'][0]
+        msg['text'] = msg['text'].replace(str(source), str(other))
+    elif defect == 'changed_bytes':
+        source.write_bytes(b'changed after approval')
+    elif defect == 'different_project':
+        value['arguments']['projectId'] = 'other-project'
+    elif defect == 'policy':
+        value['result']['content'][0]['text'] += ' ACCESS_DENIED'
+    attachment = error['chat_attachment_event']
+    event = json.loads((root / attachment['path']).read_text())
+    if defect == 'different_attachment':
+        event['payload']['content'][1]['image_url'] = 'data:image/png;base64,eA=='
+    if defect == 'assistant_event':
+        event['payload']['role'] = 'assistant'
+    if defect == 'later_event':
+        event['timestamp'] = '2099-01-01T00:00:00Z'
+    error = write(root, error['path'], value)
+    if defect != 'missing_event':
+        error['chat_attachment_event'] = write(root, attachment['path'], event)
+    with pytest.raises(ValueError, match='exact evidenced source-upload'):
+        jobs.retry_upload_after_transport_error(root, upload_id=upload['upload_id'], observed_error=error)
     assert pa._standing_upload_batch_count(root, 'openart_mcp') == 1
 
 
@@ -3044,7 +3171,7 @@ def test_motion_reference_evidence_never_adds_factory_review_gate(neutral_packag
 
 def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, episode_controls=None,
                          public_layout=False, transitive=False, generated_identity=False,
-                         shared_boundary=False):
+                         supplied_mixed_identity=False, shared_boundary=False):
     """Legacy incompatible synthetic activation, complete current board evidence."""
     from lib import production_boards as boards
     root, package, bind = neutral_package
@@ -3111,6 +3238,18 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
                 asset['role'] = 'identity_reference'
         for shot in template['shots'][:2]:
             shot['cast_ids'].append('new-cast')
+    if supplied_mixed_identity:
+        from lib.shot_contract import ASSET_PREDICATES
+        from tests.lib.test_production_images import PNG
+
+        spec['image_nodes'].remove(node_by_id['other'])
+        path = root / 'assets/images/supplied-start.png'
+        path.write_bytes(PNG + b'SYNTHETIC supplied starting board')
+        sha = request.file_sha256(path)
+        spec['references'].append({'id': 'other', 'role': 'start_frame', 'path': str(path.relative_to(root)),
+            'sha256': sha, 'review': attestation(sha, ASSET_PREDICATES, revision='r1'),
+            'applicability': {'story_revision': 'r1', 'roles': ['start_frame']}})
+        next(a for a in template['assets'] if a['id'] == 'cast')['cast_ids'].append('second-actor')
     request.prepare_package(root, bind(package))
     kwargs = standing_treatment_fixture(root, treatment='frame_conditioned')
     setup = json.loads((root / kwargs['standing_setup']['path']).read_text()); setup.pop('authorization')
@@ -3143,7 +3282,8 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
     pa.activate_standing_run(root, **kwargs)
     images.activate_standing_image_envelope(root)
     for slot in ('payoff', 'start', 'end', 'other', 'third-start', 'third-end'):
-        retain_factory_board(root, slot, predicates={'cast_count': 'pass'})
+        if not supplied_mixed_identity or slot != 'other':
+            retain_factory_board(root, slot, predicates={'cast_count': 'pass'})
     contract = execution.load_shot_contract(root)
     from lib.shot_contract import PROJECT_PREDICATES, SHOT_PREDICATES
     contract['project_review'] = attestation(project_review_subject(contract), PROJECT_PREDICATES, revision='r1')
@@ -3151,6 +3291,95 @@ def frame_shapes_fixture(neutral_package, monkeypatch, *, cast_bearing=False, ep
         shot['review'] = attestation(shot_review_subject(contract, shot['id']), SHOT_PREDICATES, revision='r1')
     write(root, 'artifacts/shot_contract.json', contract)
     return root
+
+
+def test_supplied_first_frame_can_carry_the_whole_relevant_subset_of_mixed_identity(
+        neutral_package, monkeypatch):
+    from lib import production_boards as boards
+    from lib.shot_contract import frame_conditioned_start
+
+    root = frame_shapes_fixture(neutral_package, monkeypatch, cast_bearing=True, supplied_mixed_identity=True)
+    contract = execution.load_shot_contract(root)
+    shot = next(s for s in contract['shots'] if s['id'] == 's2')
+    projection = pa.current_projection(root, 's2')
+    policy, policy_sha, _ = pa.require_active_policy(root, shot_id='s2')
+    frame = frame_conditioned_start(contract, shot, root)
+    asset = next(a for a in projection['assets'] if a['id'] == 'cast')
+    assert asset['cast_ids'] == ['actor', 'second-actor'] and shot['cast_ids'] == ['actor']
+    member = {'sha256': asset['sha256'], 'role': 'identity_reference', 'cast_ids': ['actor']}
+    composite = {'sha256': frame['sha256'], 'role': 'start_frame', 'members': [member]}
+
+    before = file_bytes(root)
+    assert pa._frame_carrier_members(root, frame, projection, [composite], policy=policy) == {'cast'}
+    for wrong in ([], ['second-actor'], ['unrelated'], ['actor', 'actor']):
+        bad = {**composite, 'members': [{**member, 'cast_ids': wrong}]}
+        with pytest.raises(pa.AutonomyError, match='one exact approved source'):
+            pa._frame_carrier_members(root, frame, projection, [bad], policy=policy)
+    for locks in ({'sources': [asset['sha256']]},
+                  {'cast': {'actor': [{'sha256': asset['sha256'], 'role': asset['role']}]}}):
+        explicit_policy = {**policy, 'locked': {**policy['locked'], **locks}}
+        with pytest.raises(pa.AutonomyError, match='one exact approved source'):
+            pa._frame_carrier_members(root, frame, projection, [composite], policy=explicit_policy)
+    pack = boards.load_board_pack(root)
+    package_path = (root / pack['package_binding']['path']).resolve()
+    original_json = pa._json
+
+    def with_native_consumer(path):
+        value = original_json(path)
+        if Path(path) == package_path:
+            consumer = next(s for s in value['boards']['shots'] if s['shot_id'] == 's2')
+            consumer['roles'].append({'asset_id': 'cast', 'role': 'reference_image'})
+        return value
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pa, '_json', with_native_consumer)
+        with pytest.raises(pa.AutonomyError, match='one exact approved source'):
+            pa._frame_carrier_members(root, frame, projection, [composite], policy=policy)
+    generated_shot = contract['shots'][0]
+    generated_frame = frame_conditioned_start(contract, generated_shot, root)
+    with pytest.raises(pa.AutonomyError, match='one exact approved source'):
+        pa._frame_carrier_members(root, generated_frame, pa.current_projection(root, generated_shot['id']),
+            [{**composite, 'sha256': generated_frame['sha256']}], policy=policy)
+    pack['board_bindings'][frame['asset_id']]['upstream_source'] = {'shot_id': 's1'}
+    with monkeypatch.context() as patch:
+        patch.setattr(boards, 'load_board_pack', lambda _: pack)
+        patch.setattr(pa, '_outgoing_carrier_sources', lambda *args, **kwargs: {})
+        with pytest.raises(pa.AutonomyError, match='one exact approved source'):
+            pa._frame_carrier_members(root, frame, projection, [composite], policy=policy)
+    assert file_bytes(root) == before
+
+    authored = request.compile_provider_prompt(root, 's2', provider='grok_cli')
+    inputs = {'project_dir': str(root), 'governance': {'shot_id': 's2'}, 'prompt': authored['prompt'],
+        'duration': 5, 'operation': 'reference_to_video', 'allow_unknown_cost': True, 'image_path': frame['path'],
+        'output_path': str(root / 'assets/video/subset.mp4'), 'compiled_request_id': 'subset',
+        'preparation_review_id': 'subset'}
+    observation = {'cli_version': '1.0.34', 'grok_path': '/SYNTHETIC/offline/grok'}
+    native = request.prepare_grok_native(inputs, observation)
+    timing = {'method': 'segmented_estimate', 'duration_seconds': 5, 'language': 'en', 'margin_seconds': .5,
+        'rationale': 'SYNTHETIC fixture', 'overlap_policy': 'serial', 'overlap_rationale': 'SYNTHETIC fixture',
+        'segments': [], 'action_windows': [{'source_pointer': '/shot_contract/shots/1/' + key,
+            'value_sha256': request.digest(shot[key]), 'start_seconds': start, 'end_seconds': end,
+            'rationale': 'SYNTHETIC fixture'} for key, start, end in
+            [('dominant_action', .1, 3), ('completed_end_state', 3.1, 4.4)]]}
+    judgment = {'version': '1.0', 'reviewer': 'SYNTHETIC offline reviewer', 'status': 'pass',
+        'evidence_kind': 'reviewed', 'predicates': [{'name': name, 'status': 'pass', 'severity': 'critical',
+            'evidence': 'SYNTHETIC fixture'} for name in sorted(request.PREDICATES)]}
+    profile = {'source': 'real'}
+    request.prepare_compiled_request(inputs, native, profile, coverage=authored['coverage'],
+        timing=timing, review=judgment, persist=True)
+    with pytest.raises(pa.AutonomyError, match='implicit locked source/cast cast is absent'):
+        pa.lock_proof(root, 's2', inputs=inputs, native=native, profile=profile)
+    inputs.update(compiled_request_id='named-subset', preparation_review_id='named-subset')
+    _, review = request.prepare_compiled_request(inputs, native, profile, coverage=authored['coverage'],
+        timing=timing, review={**judgment, 'composite_boards': [composite]}, persist=True)
+    assert review['composite_boards'] == [composite]
+    lock = pa.lock_proof(root, 's2', inputs=inputs, native=native, profile=profile)
+    assert lock == pa._root_lock_proof(root, 's2', inputs=inputs, native=native, profile=profile,
+        policy_context=(policy, policy_sha), retained_lock_digest=lock, historical_replay=True)
+    scope = pa.derive_scope(root, inputs, provider='grok_cli', observation=observation)
+    assert scope['derived_from_policy']['lock_digest'] == lock
+    pa.validate_derived_scope(root, scope, inputs=inputs, observation=observation)
+    assert execution._attempts(root) == []
 
 
 @pytest.fixture
@@ -3378,6 +3607,62 @@ def test_same_start_bytes_reuse_recorded_upload_after_fresher_review(neutral_pac
     source.write_bytes(source.read_bytes() + b'SYNTHETIC changed source')
     with pytest.raises(ValueError, match='source hash differs'):
         jobs.reuse_uploaded_input_asset(root, asset, account_binding=account, openart_project_id=project_id)
+
+
+def test_recorded_first_frame_upload_survives_separate_start_and_identity_reviews(
+        neutral_package, guided_observations, monkeypatch):
+    from lib import openart_mcp as mcp, openart_mcp_jobs as jobs, production_boards as boards
+
+    monkeypatch.setattr(mcp, '_ALLOW_FIXTURE_PRODUCTION', True)
+    root = frame_shapes_fixture(neutral_package, monkeypatch, public_layout=True,
+                                cast_bearing=True, generated_identity=True)
+    pack = boards.load_board_pack(root)
+    source = root / pack['board_bindings']['other']['path']
+    account = mcp.account_summary()
+    project_id = 'fixture-project'
+    authority = pa.derive_standing_upload_authority(root, shot_id='s2', provider='openart_mcp',
+        files=[str(source)], account=account, openart_project_id=project_id)
+    declaration = {'upload_authorization_id': authority['upload_id']}
+    batch = jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration,
+        openart_project_id=project_id)
+    jobs.record_upload_receipt(root, upload_id=batch['upload_id'], result={'projectId': project_id,
+        'results': [{'fileId': 's2-file', 'status': 'SUCCESS', 'visualReference': {
+            'id': 's2-first-frame', 'type': 'image', 'url': 'https://fixture.invalid/s2.png', 'metadata': {}}}]})
+    asset = {'role': 'first_frame', 'source_path': str(source), 'source_sha256': request.file_sha256(source)}
+    reuse = dict(account_binding=account, openart_project_id=project_id)
+    original = jobs.reuse_uploaded_input_asset(root, asset, **reuse)
+    assert original['upload_id'] == 's2-first-frame'
+    old = authority['authority']['derived_from_standing_run']['source_binding']
+
+    def refresh(aid, roles, label, *, status='pass'):
+        review = copy.deepcopy(boards._observation(pack, aid, roles[0])['review'])
+        review.update(review_id=label, reviewer=pack['specification']['reviewer'], status=status)
+        review['predicates'][0].update(status=status, evidence='SYNTHETIC revised observation of the same bytes.')
+        boards.record_board_review(root, aid, review, roles=roles, images=images)
+
+    refresh('other', ['start_frame'], 'updated-start-only')
+    current = request.source_packet(root, 's2', provider='openart_mcp', check_native_controls=False)['binding']
+    assert current['frame_input']['review_sha256'] != old['frame_input']['review_sha256']
+    assert current['references'] == old['references']
+    assert jobs.reuse_uploaded_input_asset(root, asset, **reuse) == original
+    assert jobs.resolve_input_asset(root, asset, _historical=True, **reuse) == original
+
+    refresh('other', ['start_frame', 'identity_reference'], 'updated-start-and-identity')
+    refresh('cast', ['identity_reference'], 'updated-cast')
+    current = request.source_packet(root, 's2', provider='openart_mcp', check_native_controls=False)['binding']
+    assert {new['id'] for new, saved in zip(current['references'], old['references']) if new != saved} == {'cast', 'other'}
+    before = file_bytes(root)
+    assert jobs.reuse_uploaded_input_asset(root, asset, **reuse) == original
+    assert jobs.resolve_input_asset(root, asset, _historical=True, **reuse) == original
+    assert file_bytes(root) == before
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.prepare_upload(root, files=[str(source)], billing_declaration=declaration, openart_project_id=project_id)
+    for role in ('last_frame', 'reference_image'):
+        with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+            jobs.reuse_uploaded_input_asset(root, {**asset, 'role': role}, **reuse)
+    refresh('cast', ['identity_reference'], 'failed-cast', status='fail')
+    with pytest.raises(ValueError, match='current standing source-transfer authority invalid'):
+        jobs.reuse_uploaded_input_asset(root, asset, **reuse)
 
 
 def test_frame_conditioned_prospective_activation_allows_pending_board_observations(neutral_package):

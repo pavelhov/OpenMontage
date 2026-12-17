@@ -99,7 +99,9 @@ class VideoTrimmer(BaseTool):
                         "start_seconds": {"type": "number", "minimum": 0},
                         "end_seconds": {"type": "number", "minimum": 0},
                         "content": {"type": "string", "enum": ["dialogue", "nonspeaking"]},
-                        "speed": {"type": "number", "minimum": 0.5, "maximum": 4.0},
+                        "speed": {"type": "number", "minimum": 0.5, "maximum": 5.0},
+                        "hold_seconds": {"type": "number", "minimum": 0,
+                            "description": "End a nonspeaking time-lapse with a silent last-frame freeze."},
                     },
                 },
             },
@@ -221,7 +223,7 @@ class VideoTrimmer(BaseTool):
         for interval in intervals:
             if (not isinstance(interval, dict)
                     or not {"start_seconds", "end_seconds", "content"} <= set(interval)
-                    or not set(interval) <= {"start_seconds", "end_seconds", "content", "speed"}):
+                    or not set(interval) <= {"start_seconds", "end_seconds", "content", "speed", "hold_seconds"}):
                 raise ValueError("retime interval needs start_seconds, end_seconds, content and optional speed")
             content = interval["content"]
             if content not in RETIME_DEFAULT_SPEEDS:
@@ -232,15 +234,41 @@ class VideoTrimmer(BaseTool):
                 raise ValueError("retime interval bounds and speed must be finite numbers")
             if not (previous_end <= start < end <= source_duration + 0.0001):
                 raise ValueError("retime intervals must be ordered, non-overlapping and inside the source")
-            if not RETIME_SPEED_RANGE[0] <= speed <= RETIME_SPEED_RANGE[1]:
-                raise ValueError("retime speed must be between 0.5 and 4.0")
-            output_end = round(cursor + (end - start) / speed, 6)
+            hold = interval.get("hold_seconds", 0)
+            lapse = "hold_seconds" in interval
+            if lapse and (content != "nonspeaking" or type(hold) not in (int, float)
+                          or not math.isfinite(hold) or hold < 0):
+                raise ValueError("hold_seconds requires a finite nonnegative nonspeaking freeze")
+            low, high = (1, 5) if lapse else RETIME_SPEED_RANGE
+            if not low <= speed <= high:
+                raise ValueError(f"retime speed must be between {low} and {high}")
+            output_end = round(cursor + (end - start) / speed + hold, 6)
             resolved.append({"source_start_seconds": start, "source_end_seconds": end, "content": content,
                              "speed": speed, "output_start_seconds": cursor, "output_end_seconds": output_end})
+            if lapse:
+                resolved[-1]["hold_seconds"] = hold
             previous_end, cursor = end, output_end
         graph = []
         for index, item in enumerate(resolved):
             bounds = f"start={item['source_start_seconds']}:end={item['source_end_seconds']}"
+            # Explicit time-lapse intervals only. Historical recipes must replay
+            # the same graph byte for byte, including their original atempo.
+            if "hold_seconds" in item:
+                speed = item["speed"]
+                freeze = item["hold_seconds"]
+                duration = item["output_end_seconds"] - item["output_start_seconds"]
+                graph.append(f"[0:v]trim={bounds},settb=AVTB,setpts=(PTS-STARTPTS)/{speed},"
+                             f"tpad=stop_mode=clone:stop_duration={freeze}[v{index}]")
+                if has_audio:
+                    # Each stage stays <= 2x to avoid FFmpeg skipping samples.
+                    tempo = []
+                    while speed > 2:
+                        tempo.append("atempo=2")
+                        speed /= 2
+                    tempo.append(f"atempo={speed}")
+                    graph.append(f"[0:a]atrim={bounds},asetpts=PTS-STARTPTS,{','.join(tempo)},"
+                                 f"atrim=duration={duration-freeze},apad,atrim=duration={duration}[a{index}]")
+                continue
             graph.append(f"[0:v]trim={bounds},setpts=(PTS-STARTPTS)/{item['speed']}[v{index}]")
             if has_audio:
                 graph.append(f"[0:a]atrim={bounds},asetpts=PTS-STARTPTS,atempo={item['speed']}[a{index}]")

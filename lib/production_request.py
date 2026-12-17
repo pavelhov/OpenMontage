@@ -574,10 +574,11 @@ def build_static_source_packet(project_dir, shot_id, *, provider):
     return packet
 
 
-def compile_provider_prompt(project_dir, shot_id, *, provider, model=None,
+def compile_provider_prompt(project_dir, shot_id, *, provider, model=None, mode=None,
                             input_assets=None, openart_project_id=None):
     packet = build_static_source_packet(project_dir, shot_id, provider=provider)
-    compiled = _compile_provider_packet(packet, provider=provider, model=model, input_assets=input_assets)
+    compiled = _compile_provider_packet(packet, provider=provider, model=model, mode=mode,
+        input_assets=input_assets)
     if provider == 'openart_mcp' and input_assets:
         compiled['_mapping_free_prompt'] = compiled['prompt']
         compiled['prompt'] += _ready_mcp_reference_mapping(project_dir, packet,
@@ -631,6 +632,54 @@ def _ready_mcp_reference_mapping(project_dir, packet, input_assets, openart_proj
 def _h3_projection(packet, provider, model):
     return (provider == 'openart_mcp' and isinstance(model, str) and model.startswith('fal-h3')
             and packet['binding'].get('prompt_compiler') == SHOOTABLE_COMPILER)
+
+
+_PIXVERSE_V6_IMAGE_PROMPT_LIMIT = 5000
+
+
+def _pixverse_projection(packet, provider, model, mode):
+    return (provider == 'openart_mcp' and model == 'pixverseV6' and mode == 'image2video'
+            and packet['binding'].get('prompt_compiler') == SHOOTABLE_COMPILER)
+
+
+def _compact_pixverse_packet(packet, compiled):
+    """Reuse exact shot-wide invariants that already apply to every transformation."""
+    if len(compiled['prompt']) <= _PIXVERSE_V6_IMAGE_PROMPT_LIMIT:
+        return None
+    rows = packet['occurrences']
+    invariants, aliases = {}, {}
+    for row in rows:
+        pointer = row['source_pointer']
+        global_match = re.fullmatch(r'(/shot_contract/shots/\d+)/prop_body_invariants/\d+', pointer)
+        if global_match:
+            invariants.setdefault((global_match[1], row['value']), row['occurrence_id'])
+        preserved_match = re.fullmatch(r'(/shot_contract/shots/\d+)/allowed_transformations/\d+/preserved_invariants/\d+', pointer)
+        if preserved_match:
+            source = invariants.get((preserved_match[1], row['value']))
+            if source is not None:
+                aliases[row['occurrence_id']] = source
+    if not aliases:
+        return None
+    reduced = _compile_packet({**packet, 'occurrences': [row for row in rows
+        if row['occurrence_id'] not in aliases]})
+    if _no_music_default(packet):
+        reduced['prompt'] += NO_MUSIC_DIRECTION
+    if len(reduced['prompt']) > _PIXVERSE_V6_IMAGE_PROMPT_LIMIT:
+        return None
+    spans = {span['occurrence_id']: span for span in reduced['coverage']}
+    reduced['coverage'] = [{**spans[aliases.get(row['occurrence_id'], row['occurrence_id'])],
+        **{key: row[key] for key in ('occurrence_id', 'source_pointer', 'value_sha256')}} for row in rows]
+    return reduced
+
+
+def _shared_literal_ids(coverage):
+    seen, shared = set(), set()
+    for span in coverage:
+        bounds = (span['start'], span['end'])
+        if bounds in seen:
+            shared.add(span['occurrence_id'])
+        seen.add(bounds)
+    return shared
 
 
 def _h3_administrative_row(packet, row):
@@ -742,8 +791,8 @@ def _compile_historical_provider_prompt(project_dir, shot_id, *, provider, nativ
     the caller separately checks retained contract deltas and exact native proof.
     """
     packet = _historical_source_packet(project_dir, shot_id, provider=provider, native=native)
-    compiled = _compile_provider_packet(packet, provider=provider, model=native.get('model'), historical=True,
-        input_assets=native.get('input_assets'))
+    compiled = _compile_provider_packet(packet, provider=provider, model=native.get('model'), mode=native.get('mode'),
+        historical=True, input_assets=native.get('input_assets'))
     original_compilations = compiled.get('_historical_compilations', [
         {key: compiled[key] for key in ('prompt', 'coverage')}])
     originals = compiled.get('_historical_prompt_variants', [compiled['prompt']])
@@ -814,7 +863,7 @@ def historical_preparation_matches(prompt, coverage, canonical):
                for variant in canonical.get('_historical_compilations', [canonical]))
 
 
-def _compile_provider_packet(packet, *, provider, model=None, historical=False, input_assets=None):
+def _compile_provider_packet(packet, *, provider, model=None, mode=None, historical=False, input_assets=None):
     h3 = _h3_projection(packet, provider, model)
     if not historical and h3:
         return _compile_h3_packet(packet, input_assets)
@@ -825,6 +874,13 @@ def _compile_provider_packet(packet, *, provider, model=None, historical=False, 
     compiled = _compile_packet(packet, native_pointer=native_pointer, qualify_offscreen=not h3)
     if not historical and _no_music_default(packet):
         compiled['prompt'] += NO_MUSIC_DIRECTION
+    compact_pixverse = None
+    if _pixverse_projection(packet, provider, model, mode):
+        current = ({**compiled, 'prompt': compiled['prompt'] + NO_MUSIC_DIRECTION}
+                   if historical and _no_music_default(packet) else compiled)
+        compact_pixverse = _compact_pixverse_packet(packet, current)
+        if not historical and compact_pixverse is not None:
+            return compact_pixverse
     if provider == 'grok_cli':
         from tools._grok_cli_media import validate_prompt
         # Reconstruction can generate a longer current spelling alongside a
@@ -834,6 +890,9 @@ def _compile_provider_packet(packet, *, provider, model=None, historical=False, 
     if historical and packet['binding'].get('prompt_compiler') == SHOOTABLE_COMPILER:
         compiled['_historical_prompt_variants'] = [compiled['prompt']]
         compiled['_historical_compilations'] = [{key: compiled[key] for key in ('prompt', 'coverage')}]
+        if compact_pixverse is not None:
+            compiled['_historical_prompt_variants'].append(compact_pixverse['prompt'])
+            compiled['_historical_compilations'].append({key: compact_pixverse[key] for key in ('prompt', 'coverage')})
         # Compile each retained cast/ending spelling with its own literal offsets.
         older_packets = []
         for action_label in ('Main action: ', 'Main action (one continuous beat): '):
@@ -1364,19 +1423,31 @@ def _validate_compiled(compiled, inputs, native, profile, packet, *, historical=
             raise ValueError('creator prompt overrides are retired; originals use their authored prompt')
         _validate_historical_prompt_override(override, prompt, packet)
     rows = _dialogue_rows(packet) if override is not None else packet['occurrences']
-    allowed_h3_aliases = set()
-    if (not historical and 'internal_shots' in packet['shot']
-            and not _h3_projection(packet, native.get('provider'), native.get('model'))):
+    allowed_aliases = set()
+    provider, model, mode = native.get('provider', 'openart_cli'), native.get('model'), native.get('mode')
+    h3_projection = _h3_projection(packet, provider, model)
+    verify_internal = not historical and 'internal_shots' in packet['shot'] and not h3_projection
+    pixverse = override is None and _pixverse_projection(packet, provider, model, mode)
+    if verify_internal or pixverse:
         # Internal cut times are generated wrappers, outside literal text spans.
         # Bind their full fresh projection too; historical originals keep replay rules.
-        expected = _compile_provider_packet(packet, provider=native.get('provider', 'openart_cli'),
-            model=native.get('model'), input_assets=native.get('input_assets'))['prompt']
-        if mcp:
-            expected += _ready_mcp_reference_mapping(inputs['project_dir'], packet,
-                native.get('input_assets', []), native['body'].get('projectId'), native=native)
-        if prompt != expected:
-            raise ValueError('internal-shot prompt differs from exact authored projection')
-    if override is None and _h3_projection(packet, native.get('provider'), native.get('model')):
+        expected = _compile_provider_packet(packet, provider=provider, model=model, mode=mode,
+            input_assets=native.get('input_assets'))
+        pixverse_aliases = _shared_literal_ids(expected['coverage']) if pixverse else set()
+        if verify_internal or pixverse_aliases:
+            canonical_prompt = expected['prompt']
+            if mcp:
+                canonical_prompt += _ready_mcp_reference_mapping(inputs['project_dir'], packet,
+                    native.get('input_assets', []), native['body'].get('projectId'), native=native)
+            if prompt != canonical_prompt and not historical:
+                if verify_internal:
+                    raise ValueError('internal-shot prompt differs from exact authored projection')
+                raise ValueError('PixVerse prompt differs from exact authored projection')
+            if pixverse_aliases and prompt == canonical_prompt:
+                if compiled['coverage'] != expected['coverage']:
+                    raise ValueError('PixVerse shared literal coverage differs from exact canonical projection')
+                allowed_aliases.update(pixverse_aliases)
+    if override is None and h3_projection:
         assets = native.get('input_assets')
         candidates = (_historical_h3_compilations(packet, assets) if historical
                       else [_compile_h3_packet(packet, assets)])
@@ -1395,8 +1466,8 @@ def _validate_compiled(compiled, inputs, native, profile, packet, *, historical=
                     if pointer.endswith(suffix):
                         source = canonical.get(pointer[:-len(suffix)] + '/' + target)
                         if source and all(alias[key] == source[key] for key in ('start', 'end', 'value_sha256')):
-                            allowed_h3_aliases.add(alias['occurrence_id'])
-            if allowed_h3_aliases and compiled['coverage'] != h3['coverage']:
+                            allowed_aliases.add(alias['occurrence_id'])
+            if allowed_aliases and compiled['coverage'] != h3['coverage']:
                 raise ValueError('H3 shared literal coverage differs from exact canonical projection')
     coverage = compiled['coverage']
     if len(rows) != len(coverage):
@@ -1415,7 +1486,7 @@ def _validate_compiled(compiled, inputs, native, profile, packet, *, historical=
         expected = str(row['value']) if isinstance(row['value'], str) else json.dumps(row['value'], ensure_ascii=False)
         if fragment != expected:
             raise ValueError('literal source occurrence dropped/changed in native prompt')
-        if any(max(start, a) < min(end, b) for a, b in spans) and row['occurrence_id'] not in allowed_h3_aliases:
+        if any(max(start, a) < min(end, b) for a, b in spans) and row['occurrence_id'] not in allowed_aliases:
             raise ValueError('duplicate coverage reuses a native fragment')
         spans.append((start, end))
     if reference_free:
@@ -2175,6 +2246,8 @@ def _compile_package_value(root, package, package_binding):
             derived.append(original)
         template['shots'] = derived
     nodes = boards._validate_spec(root, spec)
+    from lib import prior_image_usage
+    mixed = prior_image_usage.validate_replacement_specification(root, spec)
     source_paths = {boards._inside(root, b['path']) for b in
         [package_binding, spec['story'], spec['approval'], *spec['references']]}
     reserved_paths = {boards._inside(root, directory + name + '.json')
@@ -2342,8 +2415,13 @@ def _compile_package_value(root, package, package_binding):
         if boards.load_board_pack(root)['specification_sha256'] != boards._digest(spec):
             raise ValueError('current board pack already binds another specification')
     if any(not path.exists() for path in targets):
-        if not same_pack and (images.image_usage(root)['total'] or episode_production_status(root)['usage']['total']):
-            raise ValueError('cannot materialize missing package artifacts after dispatch')
+        if not same_pack:
+            # A verified pre-activation debit is not an engine dispatch. Never
+            # exempt actual calls or an unrelated package from the restore gate.
+            dispatched = any(row['counted'] and not (mixed and row['state'] == 'historical_output')
+                for row in images.image_usage(root)['occurrences'])
+            if dispatched or episode_production_status(root)['usage']['total']:
+                raise ValueError('cannot materialize missing package artifacts after dispatch')
     return spec, records, targets
 
 
